@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Date:** 2026-11-28
 - **Accepted-by:** Tim WU (2026-11-28, in the session that built it)
-- **Status:** accepted
+- **Status:** shipped
 
 ## Problem
 - **Per-run QA passwords need a broker that exists before the workflow calls it.** The workflow change

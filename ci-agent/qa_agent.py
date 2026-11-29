@@ -38,6 +38,11 @@ from urllib.parse import urljoin, urlparse
 import boto3
 from botocore.config import Config as BotoConfig
 
+from harness_lock import HeldLease, LockBusy
+from invoke_hold import (HoldingLock, HoldNotConfirmed, InvokeGuard, StreamEnd, busy_message, may_release,
+                         write_marker)
+from qa_reset_broker import BrokerUnavailable, call_rotate
+
 REGION = os.environ.get("AWS_REGION", "us-east-1")
 
 
@@ -55,8 +60,12 @@ DEFAULT_HARNESS = f"arn:aws:bedrock-agentcore:{REGION}:{ACCOUNT_ID}:harness/{UI_
 DEFAULT_BUCKET = os.environ.get("QA_BUCKET", f"token-monitor-qa-reports-{ACCOUNT_ID}")
 # Two personas, two secrets. Both default names match the harness role's `login-creds-*` read grant.
 DEFAULT_SECRET = os.environ.get("QA_VIEWER_SECRET", "token-monitor-demo/login-creds-viewer")  # non-admin: explores
-DEFAULT_ADMIN_SECRET = os.environ.get("QA_ADMIN_SECRET", "token-monitor-demo/login-creds")    # admin: read-only pass
+DEFAULT_ADMIN_SECRET = os.environ.get("QA_ADMIN_SECRET", "token-monitor-demo/login-creds-qa-admin")  # admin: read-only pass; CI-only
 DEFAULT_ADMIN_PAGES = os.environ.get("QA_ADMIN_PAGES", "settings")  # relative to --url, comma-separated
+# Per-run passwords (feature-53): the reset broker rotates both logins inside the lease, before and after the passes.
+# QA_ROTATION=manual is the kill switch for a broker outage; the owner then rotates by hand after each run.
+DEFAULT_ROTATION = "broker"
+DEFAULT_BROKER_FUNCTION = "qa-login-reset"
 
 # The QA login used to be an admin of the app, and STEP 2 said "interact where sensible" with no
 # limit, on a page offering Save / Edit / Remove. These rules are the limit. They sit in the prompt
@@ -182,16 +191,19 @@ def _tool_call(name: str, raw: str) -> dict:
     return {"tool": name, "input": inp}
 
 
-def safe_stream(resp, tool_calls=None) -> str:
+def safe_stream(resp, tool_calls=None, end=None) -> str:
     """Like stream_text, but if the stream drops (read timeout, connection reset) partway,
     return whatever text arrived so far instead of raising — a long UI run can outlast the
     socket, and a partial transcript is still worth salvaging findings from.
     When `tool_calls` is a list, every tool use the stream carries is appended to it as
-    {"tool", "input"} for audit_actions, including a block the stream never closed."""
+    {"tool", "input"} for audit_actions, including a block the stream never closed.
+    When `end` is a StreamEnd, every event and any stream error go to it (invoke_hold_spec.json: endRule)."""
     out = []
     blocks = {}  # contentBlockIndex -> open toolUse block (indices restart in every message)
     try:
         for event in resp["stream"]:
+            if end is not None:
+                end.feed(event)
             if "contentBlockDelta" in event:
                 ev = event["contentBlockDelta"]
                 delta = ev.get("delta", {})
@@ -210,6 +222,8 @@ def safe_stream(resp, tool_calls=None) -> str:
                 if blk is not None:
                     tool_calls.append(_tool_call(blk["name"], "".join(blk["input"])))
     except Exception as e:  # botocore/urllib3 read timeout, connection reset, etc.
+        if end is not None:
+            end.fail(e)
         got = sum(len(x) for x in out)
         # "Partial" only means something when there IS a part. A stream that failed before emitting
         # anything (Bedrock ServiceUnavailable on #64, twice) is not a partial transcript — it is no
@@ -493,11 +507,30 @@ appear in "findings" (so it stays blocking)."""
 
 
 def run_pass(client, harness_arn: str, session_id: str, actor_id: str, prompt: str,
-             prior_findings: list, label: str):
+             prior_findings: list, label: str, guard):
     """One harness session for one persona: exploration, the structured-output follow-up, salvage,
     normalisation, the exploration-evidence guard and the reconciliation contract.
-    Returns (report, transcript, tool_calls) — tool_calls covers every attempt, for the audit."""
+    Returns (report, transcript, tool_calls) — tool_calls covers every attempt, for the audit.
+    Every invoke_harness goes through `guard` (invoke_hold.InvokeGuard): the lease is extended and confirmed to cover
+    the invocation first (HoldNotConfirmed: no invoke), and how its stream ended is recorded after."""
     tool_calls = []
+
+    def invoke(messages):
+        guard.before()
+        end = StreamEnd()
+        slot = guard.start()  # not ended until its stream says so, also if a cancel interrupts what follows
+        try:
+            resp = client.invoke_harness(harnessArn=harness_arn, runtimeSessionId=session_id, actorId=actor_id,
+                                         messages=messages)
+        except Exception as e:  # the invocation may have started anyway: not ended
+            end.fail(e)
+            guard.finish(slot, end.result())
+            raise
+        out = safe_stream(resp, tool_calls, end)
+        r = end.result()
+        guard.finish(slot, r)
+        print(f"— {label} stream: {r['kinds']} -> {'ended' if r['ended'] else 'NOT ended: ' + r['why']}", flush=True)
+        return out
 
     def invoke_with_retry(messages, what):
         """Invoke the harness; if the stream dies before emitting ANY text, try again (twice, with
@@ -506,11 +539,7 @@ def run_pass(client, harness_arn: str, session_id: str, actor_id: str, prompt: s
         absorb rather than report as a run. A stream that emitted something is not retried: the
         agent's partial work is real evidence and a fresh run would not be comparable."""
         for attempt in range(1, 4):
-            resp = client.invoke_harness(
-                harnessArn=harness_arn, runtimeSessionId=session_id, actorId=actor_id,
-                messages=messages,
-            )
-            out = safe_stream(resp, tool_calls)
+            out = invoke(messages)
             if out.strip() or attempt == 3:
                 return out
             wait = 30 * attempt
@@ -537,13 +566,11 @@ def run_pass(client, harness_arn: str, session_id: str, actor_id: str, prompt: s
             "as a finding with a severity. If you truly saw no issues, return an empty findings array."
         )
         try:
-            resp2 = client.invoke_harness(
-                harnessArn=harness_arn, runtimeSessionId=session_id, actorId=actor_id,
-                messages=[{"role": "user", "content": [{"text": followup}]}],
-            )
-            text2 = safe_stream(resp2, tool_calls)
+            text2 = invoke([{"role": "user", "content": [{"text": followup}]}])
             print(f"\n--- {label} structured-output pass ---\n" + text2)
             report = extract_json(text2) or report
+        except HoldNotConfirmed:
+            raise  # not invoked; the stage withholds the verdict
         except Exception as e:
             # Never let the structured-output pass crash the stage — fall back to salvaging
             # findings from the exploration transcript we already have.
@@ -665,6 +692,14 @@ def main() -> int:
     ap.add_argument("--prior-report", default=None,
                     help="Path to the previous round's qa report; findings in it are re-verified "
                          "one by one (FIXED / STILL_FAILING) so the fix loop converges observably.")
+    ap.add_argument("--lock-wait", type=float, default=float(os.environ.get("QA_LOCK_WAIT", "1200")),
+                    help="Seconds to wait for the UI harness lock (harness_lock_spec.json) before refusing.")
+    ap.add_argument("--lease-held", default="",
+                    help="State file of a lease the workflow already holds (harness_lock_cli.py acquire); "
+                         "qa_agent.py then checks it before every step and never renews or releases it.")
+    ap.add_argument("--ended-marker", default="",
+                    help="Where to write whether every harness invocation ended normally (invoke_hold_spec.json); "
+                         "harness_lock_cli.py release reads it before deleting the lease.")
     args = ap.parse_args()
 
     session_id = args.session_id or f"qa-ci-{secrets.token_hex(16)}"
@@ -675,6 +710,110 @@ def main() -> int:
     if problem:
         return refuse_target(args.out, problem)
 
+    rotation = os.environ.get("QA_ROTATION") or DEFAULT_ROTATION
+    if rotation not in ("broker", "manual"):
+        return refuse_target(args.out, f"QA_ROTATION={rotation!r} is neither 'broker' nor 'manual'")
+
+    # One signed-in run at a time on the shared harness and QA logins (feature-53). In CI the workflow holds the lease
+    # from before the deploy (--lease-held); otherwise it is taken here. Either way it is in force before any harness
+    # call, checked before every signed-in step, and released only if still ours.
+    s3 = boto3.client("s3", region_name=args.region)
+    if args.lease_held:
+        lock = HeldLease(args.lease_held)
+        problem = lock.problem(session_id)
+        if problem:
+            return refuse_target(args.out, problem)
+        guard = InvokeGuard(s3, args.bucket, session_id, state_path=args.lease_held, clock=lock.clock)
+    else:
+        lock = HoldingLock(s3, args.bucket, lock_owner(), session_id)
+        try:
+            lock.acquire(args.lock_wait)
+        except LockBusy as e:
+            return refuse_target(args.out, f"the UI harness is busy: {busy_message(e.holder)}; "
+                                           f"waited {args.lock_wait:.0f} s")
+        except Exception as e:  # noqa: BLE001 — cannot coordinate, so do not sign in
+            return refuse_target(args.out, f"could not take the UI harness lock ({type(e).__name__}: {e})")
+        guard = InvokeGuard(s3, args.bucket, session_id, lock=lock, clock=lock.clock, sleep=lock.sleep)
+    lock.start_heartbeat()
+    logins = ["viewer"] + (["admin"] if args.admin_secret_id and admin_pages else [])
+    lam = boto3.client("lambda", region_name=args.region) if rotation == "broker" else None
+    function = os.environ.get("QA_BROKER_FUNCTION") or DEFAULT_BROKER_FUNCTION
+    try:
+        if lam is not None:
+            problem = rotate_logins(lam, function, logins, session_id, sign_out=False, lock=lock)
+            if problem:
+                return refuse_target(args.out, f"could not rotate the QA passwords ({problem})")
+        return run_stage(args, session_id, admin_pages, lock, rotation, guard)
+    finally:
+        ended = guard.ended()
+        if args.ended_marker:
+            write_marker(args.ended_marker, session_id, guard.ends)
+        gho = os.environ.get("GITHUB_OUTPUT")
+        if gho:
+            with open(gho, "a") as f:
+                f.write(f"harness_ended={'true' if ended else 'false'}\n")
+        if lam is not None:
+            # Always, also after a refusal, a lost lease or an exception: the passwords this run saw must not outlive it.
+            problem = rotate_logins(lam, function, logins, session_id, sign_out=True, lock=None)
+            if problem:
+                print(f"::error::rotate-after failed ({problem}); the workflow's always() step and the next run retry",
+                      flush=True)
+                note_unrotated(args.out, problem)
+        lock.stop_heartbeat()
+        if not args.lease_held:
+            ok, why = may_release(guard.hold_until(), ended, lock.clock())
+            if ok:
+                print(f"— harness lock {'released' if lock.release() else 'not ours any more; nothing deleted'} ({why})",
+                      flush=True)
+            else:
+                print(f"::warning::harness lock kept: {why}", flush=True)
+
+
+def rotate_logins(lam, function: str, logins, run_id: str, sign_out: bool, lock=None):
+    """Rotate each login through the reset broker. Returns None, or the first problem. With `lock`, each call first
+    checks the lease (spec: checkBeforeEachStep); rotate-after passes no lock and tries every login."""
+    problems = []
+    for name in logins:
+        if lock is not None and lock.is_lost():
+            return "the harness lease was lost"
+        try:
+            reply = call_rotate(lam, function, name, run_id, sign_out)
+        except BrokerUnavailable as e:
+            reply = {"ok": False, "error": f"broker unavailable: {e}"}
+        print(f"— rotate {name} (signOut={sign_out}): {'ok' if reply['ok'] else reply['error']}", flush=True)
+        if not reply["ok"]:
+            problems.append(f"{name}: {reply['error']}")
+            if not sign_out:
+                break
+    return "; ".join(problems) or None
+
+
+UNROTATED_NOTE = "password still valid until the next rotation"
+
+
+def note_unrotated(path: str, problem: str) -> None:
+    """Rotate-after failed, so say so in the report: this run's password outlives the run. After a lost lease the
+    broker refuses (correctly: rotating would break the run that holds the lease now), and only the next run's
+    rotate-before, or the optional backstop, ends that password."""
+    try:
+        with open(path) as f:
+            report = json.load(f)
+    except (OSError, ValueError):
+        return  # no report to annotate; the ::error:: line above still says it
+    report["rotation_after"] = f"failed: {problem}"
+    report["note"] = "; ".join(x for x in (report.get("note"), f"rotate-after failed ({problem}): {UNROTATED_NOTE}") if x)
+    with open(path, "w") as f:
+        json.dump(report, f, indent=2)
+
+
+def lock_owner() -> str:
+    """The lease's `owner`: the CI run, or QA_LOCK_OWNER, or 'manual'."""
+    run = os.environ.get("GITHUB_RUN_ID")
+    return f"ci:{run}" if run else (os.environ.get("QA_LOCK_OWNER") or "manual")
+
+
+def run_stage(args, session_id: str, admin_pages: list, lock, rotation: str = DEFAULT_ROTATION, guard=None) -> int:
+    """Everything after the target check and the lock: the passes, the report, the published flags."""
     # Reconciliation: a prior round's findings must each be explicitly re-verified, so the
     # auto-fix loop converges observably instead of relying on a fresh exploration to
     # happen to re-cover them. Each finding goes back to the pass that filed it: the viewer
@@ -704,17 +843,46 @@ def main() -> int:
     print(f"🧪 UI QA Agent — session {session_id}\n   target {args.url}\n   passes "
           + ", ".join(f"{p[0]} ({p[2]})" for p in plan), flush=True)
 
-    passes = []
+    passes, skipped, hold_problem = [], [], None
     for persona, expected, secret_id, prefix, sid, actor in plan:
+        # Every signed-in step re-checks the lease: a pass that starts after the lease was lost could overlap another
+        # run (and, with per-run passwords, sign in with a password that run has already changed).
+        if lock.is_lost() or hold_problem:
+            skipped.append(persona)
+            continue
         mine = [p for p in prior_findings if (p.get("persona") == "admin") == (persona == "admin")]
         prompt = build_prompt(persona, region=args.region, secret_id=secret_id, bucket=args.bucket,
                               run_prefix=prefix, admin_pages=admin_pages)
         # The URL is injected via the secret; also state it plainly so the agent has it up front.
         prompt = f"Target URL: {args.url}\n\n" + prompt + reconciliation_block(mine)
-        report, _, calls = run_pass(client, args.harness_arn, sid, actor, prompt, mine, persona)
+        try:
+            report, _, calls = run_pass(client, args.harness_arn, sid, actor, prompt, mine, persona, guard)
+        except HoldNotConfirmed as e:
+            hold_problem = f"the harness lease could not be extended to cover an invocation ({e})"
+            print(f"::error::{hold_problem}; no further harness call", flush=True)
+            skipped.append(persona)
+            continue
         passes.append({"persona": persona, "persona_expected": expected, "session_id": sid,
                        "report": report, "audit": audit_actions(calls, strict=(persona == "admin"))})
+    if not passes:
+        return refuse_target(args.out, hold_problem or "the harness lease was lost before the first pass")
     report = merge_reports(passes)
+    if skipped:
+        report["skipped_passes"] = skipped
+    report["rotation"] = rotation
+    if rotation == "manual":
+        report["note"] = "; ".join(x for x in (report.get("note"), "QA_ROTATION=manual: the reset broker was skipped, "
+                                                "so rotate the QA passwords by hand after this run") if x)
+    if hold_problem:
+        report["overall"] = "UNKNOWN"
+        report["note"] = "; ".join(x for x in (report.get("note"), hold_problem, f"skipped: {', '.join(skipped)}") if x)
+    if lock.is_lost():
+        # Another run took the lease over mid-run, so the two may have overlapped (and, with per-run passwords,
+        # signed in with each other's password). The verdict is withheld whatever the findings say.
+        report["overall"] = "UNKNOWN"
+        report["note"] = "; ".join(x for x in (report.get("note"), "the harness lease was lost mid-run; "
+                                                "another run may have overlapped this one",
+                                                f"skipped: {', '.join(skipped)}" if skipped else "") if x)
 
     with open(args.out, "w") as f:
         json.dump(report, f, indent=2)

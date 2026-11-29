@@ -3,7 +3,7 @@
 - **Intent:** ./intent.md
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-28, in the session that built it)
-- **Status:** signed-off
+- **Status:** shipped
 
 ## Behaviour
 1. `ci-agent/harness_lock_spec.json` and `ci-agent/harness_lock.py` define the lease's format and rules.
