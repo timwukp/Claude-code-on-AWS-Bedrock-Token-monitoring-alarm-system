@@ -37,7 +37,7 @@ jobs:
       - run: npm test --if-present
       - run: python3 -m unittest test_etl     # Fargate ETL pure logic, stdlib only
         working-directory: backend/analysis
-      - run: python3 -m unittest test_agents test_broker test_harness_lock test_invoke_hold  # CI agents, the reset broker, the harness lease and its hold; stdlib only
+      - run: python3 -m unittest test_agents test_broker test_harness_lock test_invoke_hold test_login_handoff  # CI agents, broker, lease, hold, login handoff (test_login_handoff runs node)
         working-directory: ci-agent
 
   frontend:

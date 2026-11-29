@@ -6,6 +6,20 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Security — the QA login never enters the UI agent's context (B4, qa-login-handoff)
+- **The agent no longer reads or types the QA password.** Before each pass the reset broker writes the current login
+  to a dedicated bucket and returns a 300 s presigned GET. The prompt carries one fixed sign-in script
+  (`ci-agent/qa_login_handoff_spec.json`). The script fetches the login, fills the form and returns only
+  `{filled, status, form, field}`. So the password stays out of the model's conversation, the runtime logs and Memory.
+- **The broker does it (option B), so the CI runner never holds the password** and the CI role gets no new permission.
+  `handoff` uses the rotate checks and never serves the shared demo admin's secret; `release-handoff` deletes by the
+  object's run tag.
+- **The audit reddens every other route to the login:** a typed password, a script naming a password field, any tool
+  input naming the secret store, the presigned URL anywhere but the exact script.
+- **`qa-login-fixture`** serves eval_runner's named, non-secret sign-in objects the same way; nobody may invoke it until
+  the owner names principals.
+- **Deploy `Tums-<env>-QaBroker` before merging:** without the broker's handoff, every pass is UNKNOWN. (PR #140)
+
 ### Fixed — a QA session id the harness accepts (feature-53 part 2 follow-up, qa-session-id-fix)
 - **`QA_SESSION_ID` was 19 characters; InvokeHarness needs 33-100.** The first live run of the lease (run 46251365307)
   rotated both QA passwords and took the lease, then botocore refused the call before sending it, and the hold kept the

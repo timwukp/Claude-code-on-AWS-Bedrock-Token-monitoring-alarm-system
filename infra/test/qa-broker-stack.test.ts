@@ -21,11 +21,13 @@ describe('QaBrokerStack (feature-53)', () => {
   const policies = () => Object.values(t.findResources('AWS::IAM::Policy')) as Array<{ Properties: any }>;
   const statements = (p: { Properties: any }) => p.Properties.PolicyDocument.Statement as any[];
   const roleRef = (p: { Properties: any }) => JSON.stringify(p.Properties.Roles);
-  const brokerRoleId = Object.keys(t.findResources('AWS::IAM::Role'))[0];
+  const brokerRoleId = Object.entries(t.findResources('AWS::IAM::Role')).find(([, r]) => (r as any).Properties.RoleName === QA_BROKER_ROLE)![0];
+  // B4: the stack also has qa-login-fixture; every broker assertion picks the broker by name.
+  const brokerFn = () => Object.values(t.findResources('AWS::Lambda::Function')).find((f: any) => f.Properties.FunctionName === QA_BROKER_FUNCTION) as any;
 
   it('creates one python3.12 function with the name the workflow calls, 30 s, its own log group with finite retention', () => {
-    t.resourceCountIs('AWS::Lambda::Function', 1);
-    const fn = Object.values(t.findResources('AWS::Lambda::Function'))[0] as any;
+    t.resourceCountIs('AWS::Lambda::Function', 2); // the broker and qa-login-fixture (B4)
+    const fn = brokerFn();
     expect(fn.Properties).toMatchObject({
       FunctionName: QA_BROKER_FUNCTION, Runtime: 'python3.12', Handler: 'qa_reset_broker.lambda_handler', Timeout: 30, MemorySize: 256,
     });
@@ -36,9 +38,11 @@ describe('QaBrokerStack (feature-53)', () => {
   });
 
   it('configures the broker from the env file: the pool from AuthStack, the default lease bucket, the logins map', () => {
-    const fn = Object.values(t.findResources('AWS::Lambda::Function'))[0] as any;
+    const fn = brokerFn();
     const env = fn.Properties.Environment.Variables;
-    expect(Object.keys(env).sort()).toEqual(['QA_BROKER_LOCK_BUCKET', 'QA_BROKER_SECRET_MAP', 'QA_BROKER_USER_POOL_ID']);
+    expect(Object.keys(env).sort()).toEqual(['QA_BROKER_HANDOFF_BUCKET', 'QA_BROKER_LOCK_BUCKET', 'QA_BROKER_SECRET_MAP', 'QA_BROKER_USER_POOL_ID']);
+    const bucketId = Object.keys(t.findResources('AWS::S3::Bucket'))[0];
+    expect(env.QA_BROKER_HANDOFF_BUCKET).toEqual({ Ref: bucketId }); // B4: the handoff bucket, from this stack
     expect(env.QA_BROKER_USER_POOL_ID).toEqual({ 'Fn::Select': [1, { 'Fn::Split': ['/', { 'Fn::ImportValue': expect.stringMatching(/UserPool.*Arn/) }] }] });
     expect(env.QA_BROKER_LOCK_BUCKET).toBe(`token-monitor-qa-reports-${cfg.account}`);
     expect(JSON.parse(env.QA_BROKER_SECRET_MAP)).toEqual({
@@ -56,7 +60,7 @@ describe('QaBrokerStack (feature-53)', () => {
         Version: '2012-10-17',
       },
     });
-    const role = Object.values(t.findResources('AWS::IAM::Role'))[0] as any;
+    const role = t.findResources('AWS::IAM::Role')[brokerRoleId] as any;
     expect(role.Properties.ManagedPolicyArns).toBeUndefined(); // no AWSLambdaBasicExecutionRole or anything else
     expect(role.Properties.Policies).toBeUndefined();
   });
@@ -66,7 +70,11 @@ describe('QaBrokerStack (feature-53)', () => {
     expect(mine).toHaveLength(1);
     const got = statements(mine[0]).map((s) => ({ sid: s.Sid, actions: [s.Action].flat().sort(), resources: JSON.stringify(s.Resource) }));
     const bySid = Object.fromEntries(got.map((g) => [g.sid ?? 'logs', g]));
-    expect(Object.keys(bySid).sort()).toEqual(['ReadTheLease', 'ResetOnlyInThisPool', 'TheQaLoginSecrets', 'logs']);
+    expect(Object.keys(bySid).sort()).toEqual(['ReadTheLease', 'ResetOnlyInThisPool', 'TheHandoffObjects', 'TheQaLoginSecrets', 'logs']);
+    // B4: put, read (for the presigned GET it signs) and delete handoff objects, under handoff/ only, in its own bucket
+    expect(bySid.TheHandoffObjects.actions).toEqual(['s3:DeleteObject', 's3:GetObject', 's3:GetObjectTagging', 's3:PutObject', 's3:PutObjectTagging']);
+    expect(bySid.TheHandoffObjects.resources).toMatch(/HandoffBucket.*Arn.*\/handoff\/\*/);
+    expect(bySid.TheHandoffObjects.resources).not.toContain('token-monitor-qa-reports');
     expect(bySid.ResetOnlyInThisPool.actions).toEqual(['cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminUserGlobalSignOut']);
     expect(bySid.ResetOnlyInThisPool.resources).toMatch(/Fn::ImportValue/); // the pool ARN, not "*"
     expect(bySid.TheQaLoginSecrets.actions).toEqual(['secretsmanager:GetSecretValue', 'secretsmanager:PutSecretValue', 'secretsmanager:UpdateSecretVersionStage']);
@@ -109,7 +117,7 @@ describe('QaBrokerStack (feature-53)', () => {
     expect(st).toHaveLength(1);
     expect(st[0]).toMatchObject({ Sid: 'InvokeTheResetBroker', Effect: 'Allow', Action: 'lambda:InvokeFunction' });
     expect(JSON.stringify(st[0].Resource)).toMatch(/Fn::GetAtt.*Broker.*Arn/);
-    expect(policies()).toHaveLength(2); // the broker's own policy and this one: no other role is touched
+    expect(policies()).toHaveLength(3); // the broker's, qa-login-fixture's (B4) and this one: no other role is touched
   });
 
   it('the config\'s CI role is the role the UI QA workflow assumes', () => {
@@ -124,11 +132,12 @@ describe('QaBrokerStack (feature-53)', () => {
   it('ships exactly the broker, the lease module and their specs, no tests and nothing else from ci-agent/', () => {
     const asm = app.synth();
     const manifest = JSON.parse(fs.readFileSync(path.join(asm.directory, `${qaBroker.artifactId}.assets.json`), 'utf8'));
-    const fn = Object.values(t.findResources('AWS::Lambda::Function'))[0] as any;
+    const fn = brokerFn();
     const key: string = fn.Properties.Code.S3Key;
     const asset = manifest.files[key.replace(/\.zip$/, '')];
     const files = fs.readdirSync(path.join(asm.directory, asset.source.path)).sort();
     expect(files).toEqual([...BROKER_FILES].sort());
+    expect([...BROKER_FILES].sort()).toEqual(['handoff_store.py', 'harness_lock.py', 'harness_lock_spec.json', 'qa_reset_broker.py', 'qa_reset_broker_spec.json']);
     for (const f of BROKER_FILES) expect(fs.existsSync(path.join(CI_AGENT_ROOT, f))).toBe(true);
   });
 

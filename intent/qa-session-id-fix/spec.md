@@ -3,7 +3,7 @@
 - **Intent:** ./intent.md
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-29: "做 (a)(b)(c)", relayed verbatim by the commander, the owner's team lead)
-- **Status:** signed-off
+- **Status:** shipped
 
 ## Behaviour
 1. `ci-agent/fixtures/invoke_harness_shape.json` holds InvokeHarness's input shape from botocore 1.43.120's

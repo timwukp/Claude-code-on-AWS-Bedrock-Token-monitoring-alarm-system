@@ -1,6 +1,6 @@
 {
   "spec": "qa-reset-broker",
-  "version": 1,
+  "version": 2,
   "purpose": "Per-run QA passwords. A small Lambda resets the two QA logins of the shared dev app, and only while the caller holds the UI harness lease (harness_lock_spec.json). Callers get lambda:InvokeFunction on it and nothing else; the broker alone holds the Cognito and Secrets Manager grants.",
   "request": {
     "action": "rotate",
@@ -10,7 +10,12 @@
   },
   "secretMap": {
     "source": "deploy configuration (env QA_BROKER_SECRET_MAP, JSON), never the request and never the secret's own content",
-    "shape": {"<name>": {"secretId": "<Secrets Manager id or ARN>", "username": "<Cognito username>"}}
+    "shape": {
+      "<name>": {
+        "secretId": "<Secrets Manager id or ARN>",
+        "username": "<Cognito username>"
+      }
+    }
   },
   "checkOrder": [
     "lease: the lock object is a valid lease, its runId equals the request's runId, and now < expiresAt",
@@ -35,11 +40,70 @@
     "poolMinimum": 12
   },
   "response": {
-    "ok": {"ok": true, "versionId": "<the new AWSCURRENT version id>"},
-    "refused": {"ok": false, "error": "one of errors"}
+    "ok": {
+      "ok": true,
+      "versionId": "<the new AWSCURRENT version id>"
+    },
+    "refused": {
+      "ok": false,
+      "error": "one of errors"
+    }
   },
-  "errors": ["bad-request", "no-lease", "lease-not-yours", "lease-expired", "unknown-secret", "policy", "write-failed"],
+  "errors": [
+    "bad-request",
+    "no-lease",
+    "lease-not-yours",
+    "lease-expired",
+    "unknown-secret",
+    "policy",
+    "write-failed",
+    "forbidden-secret",
+    "handoff-not-yours"
+  ],
   "forbidden": "The password never appears in a response, a log record, an exception's str or repr, or a trace. Errors carry only the step name and the AWS error code.",
-  "singleUse": "The password is single-use: the agent still sees it once (STEP 0 prints it for the browser's type action), so it lands in the invocation log and Memory events. Because every run rotates it before and after, any such copy no longer signs in once the run ends.",
-  "killSwitch": "QA_ROTATION=manual makes qa_agent.py skip the broker; the owner must then rotate by hand after each run. The default is QA_ROTATION=broker."
+  "singleUse": "Since B4 the agent no longer sees the password: the handoff script fills the form from a presigned URL. Rotation before and after every run still bounds any copy from older runs.",
+  "killSwitch": "QA_ROTATION=manual makes qa_agent.py skip the broker; the owner must then rotate by hand after each run. The default is QA_ROTATION=broker.",
+  "actions": [
+    "rotate",
+    "handoff",
+    "release-handoff"
+  ],
+  "handoff": {
+    "why": "B4 option B (owner: \"\u9009 B\"): the broker, which already reads the login, hands it to the UI agent's browser through a presigned GET, so the CI runner never holds it and the agent's model never sees it (qa_login_handoff_spec.json).",
+    "request": {
+      "action": "handoff",
+      "secret": "a key of the secret map",
+      "runId": "the runId of the lease the caller holds"
+    },
+    "checks": "the same lease and secret checks as rotate (checkOrder 1-2); and the secret is not in neverServe",
+    "reads": "GetSecretValue(SecretId, VersionStage = 'AWSCURRENT'): this run's rotate-before value",
+    "writes": "PutObject(handoff bucket, handoff/<32 hex>.json, {\"email\", \"password\"} only, Tagging runId=<runId>)",
+    "prefix": "handoff/",
+    "expiresSeconds": 300,
+    "signatureVersion": "s3v4 (botocore's default S3 presign is SigV2, with an absolute Expires and no X-Amz-Expires)",
+    "reply": {
+      "ok": true,
+      "url": "<presigned GET>",
+      "key": "handoff/<32 hex>.json",
+      "versionId": "<the AWSCURRENT version read>"
+    },
+    "neverServe": [
+      "token-monitor-demo/login-creds"
+    ],
+    "release": {
+      "request": {
+        "action": "release-handoff",
+        "key": "the key the handoff reply returned (handoff/<32 hex>.json)",
+        "runId": "the runId the handoff was issued for"
+      },
+      "leaseChecked": false,
+      "checks": "the key fullmatches handoff/<32 hex>.json; the object's runId tag equals the request's runId (else handoff-not-yours). No lease check: a lease can lapse before the release.",
+      "writes": "DeleteObject(handoff bucket, key)",
+      "absent": "an object that is already gone is a success, so callers can release after the sign-in step and again in finally",
+      "reply": {
+        "ok": true
+      }
+    },
+    "store": "handoff_store.py, shared with qa_login_fixture.py"
+  }
 }

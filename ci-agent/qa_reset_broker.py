@@ -12,9 +12,11 @@ callers (qa_agent.py, harness_lock_cli.py) use.
 import json
 import logging
 import os
+import re
 import secrets as _secrets
 import time
 
+import handoff_store
 from harness_lock import parse, valid_lease, SPEC as LOCK_SPEC
 
 SPEC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "qa_reset_broker_spec.json"),
@@ -22,6 +24,8 @@ SPEC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 ERRORS = tuple(SPEC["errors"])
 POLICY = SPEC["passwordPolicy"]
 LOG = logging.getLogger("qa_reset_broker")
+HANDOFF = SPEC["handoff"]
+HANDOFF_KEY = handoff_store.KEY
 
 
 class BrokerUnavailable(Exception):
@@ -29,13 +33,14 @@ class BrokerUnavailable(Exception):
 
 
 class Config:
-    def __init__(self, user_pool_id: str, bucket: str, secret_map: dict):
+    def __init__(self, user_pool_id: str, bucket: str, secret_map: dict, handoff_bucket: str = ""):
         self.user_pool_id, self.bucket, self.secret_map = user_pool_id, bucket, secret_map
+        self.handoff_bucket = handoff_bucket
 
     @classmethod
     def from_env(cls):
         return cls(os.environ["QA_BROKER_USER_POOL_ID"], os.environ["QA_BROKER_LOCK_BUCKET"],
-                   json.loads(os.environ["QA_BROKER_SECRET_MAP"]))
+                   json.loads(os.environ["QA_BROKER_SECRET_MAP"]), os.environ["QA_BROKER_HANDOFF_BUCKET"])
 
 
 def policy_ok(pw) -> bool:
@@ -72,17 +77,25 @@ def _refuse(error: str, why: str = "") -> dict:
 
 
 def _bad(event) -> bool:
-    return (not isinstance(event, dict) or event.get("action") != "rotate"
-            or not isinstance(event.get("secret"), str) or not event.get("secret")
-            or not isinstance(event.get("runId"), str) or not event.get("runId")
-            or not isinstance(event.get("signOut", False), bool))
+    if not isinstance(event, dict) or not isinstance(event.get("runId"), str) or not event.get("runId"):
+        return True
+    action = event.get("action")
+    if action == "release-handoff":
+        return not isinstance(event.get("key"), str) or not HANDOFF_KEY.fullmatch(event["key"])
+    if action not in ("rotate", "handoff"):
+        return True
+    return (not isinstance(event.get("secret"), str) or not event.get("secret")
+            or (action == "rotate" and not isinstance(event.get("signOut", False), bool)))
 
 
 def handle(event, *, s3, secrets, cognito, config: Config, clock=time.time, rng=None) -> dict:
     """One rotation, following the spec's checkOrder then writeOrder. Returns {ok, versionId} or {ok: False, error}."""
     if _bad(event):
         return _refuse("bad-request")
-    run_id, name, sign_out = event["runId"], event["secret"], event.get("signOut", False)
+    action, run_id = event["action"], event["runId"]
+    name, sign_out = event.get("secret"), event.get("signOut", False)
+    if action == "release-handoff":  # by the object's runId tag, not the lease: a lease can lapse before the release
+        return _release(event["key"], run_id, s3=s3, config=config)
 
     # check 1: the lease is held by this runId and has not expired
     try:
@@ -103,6 +116,10 @@ def handle(event, *, s3, secrets, cognito, config: Config, clock=time.time, rng=
     if not entry:
         return _refuse("unknown-secret")
     secret_id, username = entry["secretId"], entry["username"]
+    if action == "handoff":
+        if secret_id in HANDOFF["neverServe"]:
+            return _refuse("forbidden-secret", name)
+        return _handoff(name, secret_id, run_id, s3=s3, secrets=secrets, config=config)
 
     # check 3: the password meets the policy, before anything is written
     password = generate_password(rng)
@@ -137,11 +154,67 @@ def handle(event, *, s3, secrets, cognito, config: Config, clock=time.time, rng=
     return {"ok": True, "versionId": new_version}
 
 
+def _handoff(name: str, secret_id: str, run_id: str, *, s3, secrets, config: Config) -> dict:
+    """B4: put the current login where the browser's handoff script can fetch it once, and return only the URL."""
+    step, c = "read", None
+    try:
+        cur = secrets.get_secret_value(SecretId=secret_id, VersionStage="AWSCURRENT")
+        version, c = cur["VersionId"], json.loads(cur["SecretString"])
+        step = "write"
+        url, key = handoff_store.write(s3, config.handoff_bucket, run_id, c["email"], c["password"])
+    except handoff_store.StoreError as e:
+        return _refuse("write-failed", str(e))
+    except Exception as e:  # noqa: BLE001 — the step and the AWS code only: a message may echo the body
+        return _refuse("write-failed", f"{step}: {_code(e)}")
+    finally:
+        c = cur = None  # noqa: F841 — drop this frame's references to the password
+    LOG.info("handoff %s for run %s -> %s (version %s)", name, run_id, key, version)
+    return {"ok": True, "url": url, "key": key, "versionId": version}
+
+
+def _release(key: str, run_id: str, *, s3, config: Config) -> dict:
+    try:
+        out = handoff_store.release(s3, config.handoff_bucket, key, run_id)
+    except handoff_store.StoreError as e:
+        return _refuse("write-failed", str(e))
+    if not out["ok"]:
+        return _refuse(out["error"], key)
+    LOG.info("handoff released: %s", key)
+    return out
+
+
 def lambda_handler(event, context):
     """AWS Lambda entry point (handler: qa_reset_broker.lambda_handler)."""
     import boto3
-    return handle(event, s3=boto3.client("s3"), secrets=boto3.client("secretsmanager"),
+    from botocore.config import Config as BotoConfig
+    # SigV4, so a presigned handoff URL carries X-Amz-Expires (<= 300 s); botocore's default S3 presign is SigV2.
+    s3 = boto3.client("s3", config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+    return handle(event, s3=s3, secrets=boto3.client("secretsmanager"),
                   cognito=boto3.client("cognito-idp"), config=Config.from_env(), clock=time.time)
+
+
+def _call(lambda_client, function_name: str, req: dict) -> dict:
+    try:
+        out = lambda_client.invoke(FunctionName=function_name, InvocationType="RequestResponse", Payload=json.dumps(req))
+        reply = json.loads(out["Payload"].read())
+    except Exception as e:  # noqa: BLE001
+        raise BrokerUnavailable(f"{function_name}: {_code(e)}") from None
+    if out.get("FunctionError") or not isinstance(reply, dict) or "ok" not in reply:
+        raise BrokerUnavailable(f"{function_name}: {out.get('FunctionError') or 'no reply'}")
+    return reply
+
+
+def call_handoff(lambda_client, function_name: str, secret: str, run_id: str) -> dict:
+    """B4: ask the broker for a login handoff. {ok, url, key, versionId} or {ok: False, error}. No password in it."""
+    reply = _call(lambda_client, function_name, {"action": "handoff", "secret": secret, "runId": run_id})
+    if not reply.get("ok"):
+        return {"ok": False, "error": str(reply.get("error"))}
+    return {k: reply[k] for k in ("ok", "url", "key", "versionId")}
+
+
+def call_release_handoff(lambda_client, function_name: str, key: str, run_id: str) -> dict:
+    reply = _call(lambda_client, function_name, {"action": "release-handoff", "key": key, "runId": run_id})
+    return {"ok": bool(reply.get("ok")), **({} if reply.get("ok") else {"error": str(reply.get("error"))})}
 
 
 def call_rotate(lambda_client, function_name: str, secret: str, run_id: str, sign_out: bool) -> dict:

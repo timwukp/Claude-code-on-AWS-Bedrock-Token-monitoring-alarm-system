@@ -21,6 +21,7 @@ LOCK_KEY=locks/ui-harness.json          # ci-agent/harness_lock_spec.json: key
 VIEWER_SECRET=token-monitor-demo/login-creds-viewer
 ADMIN_SECRET=token-monitor-demo/login-creds-qa-admin
 DEMO_SECRET=token-monitor-demo/login-creds   # the shared demo admin login people use: the broker must have NO grant on it
+HANDOFF_BUCKET="${QA_HANDOFF_BUCKET:-tums-qa-handoff-$(aws sts get-caller-identity --query Account --output text)}"  # B4
 
 ACCT=$(aws sts get-caller-identity --query Account --output text)
 BUCKET="token-monitor-qa-reports-$ACCT"
@@ -57,6 +58,12 @@ simulate "$BROKER_ROLE" s3:PutObject "arn:aws:s3:::$BUCKET/$LOCK_KEY" implicitDe
 simulate "$CI_ROLE" lambda:InvokeFunction "$FN_ARN" allowed
 simulate "$CI_ROLE" cognito-idp:AdminSetUserPassword "$POOL_ARN" implicitDeny
 simulate "$CI_ROLE" secretsmanager:PutSecretValue "$V_ARN" implicitDeny
+# B4: the broker writes, reads and deletes handoff objects; the CI role gets nothing in that bucket.
+simulate "$BROKER_ROLE" s3:PutObject "arn:aws:s3:::$HANDOFF_BUCKET/handoff/x.json" allowed
+simulate "$BROKER_ROLE" s3:DeleteObject "arn:aws:s3:::$HANDOFF_BUCKET/handoff/x.json" allowed
+simulate "$BROKER_ROLE" s3:PutObject "arn:aws:s3:::$HANDOFF_BUCKET/other/x.json" implicitDeny
+simulate "$CI_ROLE" s3:GetObject "arn:aws:s3:::$HANDOFF_BUCKET/handoff/x.json" implicitDeny
+simulate "$CI_ROLE" secretsmanager:GetSecretValue "$V_ARN" implicitDeny
 
 STATE=$(aws lambda get-function-configuration --function-name "$FN" --region "$REGION" \
   --query '[State,LastUpdateStatus,Runtime,Handler]' --output text)
@@ -72,5 +79,11 @@ aws lambda invoke --function-name "$FN" --region "$REGION" --cli-binary-format r
 echo "probe (a runId that holds no lease): $(cat "$OUT")"
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r == {"ok": False, "error": "no-lease"} else 1)' "$OUT" \
   || { echo "  EXPECTED {\"ok\": false, \"error\": \"no-lease\"} (a lease held now gives lease-not-yours: re-run when the harness is free)"; fails=$((fails + 1)); }
+
+aws lambda invoke --function-name "$FN" --region "$REGION" --cli-binary-format raw-in-base64-out \
+  --payload '{"action":"handoff","secret":"viewer","runId":"verify-probe-no-lease"}' "$OUT" >/dev/null
+echo "handoff probe (no lease): $(cat "$OUT")"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r == {"ok": False, "error": "no-lease"} else 1)' "$OUT" \
+  || { echo "  EXPECTED {\"ok\": false, \"error\": \"no-lease\"}"; fails=$((fails + 1)); }
 
 [ "$fails" -eq 0 ] && echo "verify-qa-broker: all checks passed" || { echo "verify-qa-broker: $fails check(s) failed" >&2; exit 1; }

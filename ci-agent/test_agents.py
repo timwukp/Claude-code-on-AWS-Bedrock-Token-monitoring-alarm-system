@@ -56,11 +56,31 @@ def browser(kind, **fields):
     return {"tool": "browser", "input": {"browser_input": {"action": {"type": kind, **fields}}}}
 
 
+import login_handoff  # noqa: E402
+HANDOFF_URL = ("https://tums-qa-handoff-111122223333.s3.amazonaws.com/handoff/{key}.json?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+               "&X-Amz-Date=20261129T131357Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Signature=abc")
+# B4: the agent signs in with the handoff script; it never types a password (qa_login_handoff_spec.json).
 ADMIN_LOGIN = [browser("init_session", session_name="qa-admin-pass"),
                browser("navigate", url="https://app.example/"),
-               browser("type", selector="input[name='email']", text="admin@example.test"),
-               browser("type", selector="input[name='password']", text="hunter2-secret"),
+               browser("evaluate", script=login_handoff.script_for(HANDOFF_URL.format(key="0" * 32))),
                browser("click", selector="button:has-text('Sign in')")]
+
+
+class FakeHandoff:
+    """B4's handoff provider, as qa_agent.run_stage uses it: issue() per pass, delete() when the pass ends."""
+    def __init__(self, fail=False):
+        self.issued, self.deleted, self.fail, self._n = [], [], fail, 0
+
+    def issue(self, login, secret_id):
+        if self.fail:
+            raise RuntimeError("handoff unavailable")
+        self._n += 1
+        key = f"{self._n:032x}"
+        self.issued.append((login, secret_id, key))
+        return HANDOFF_URL.format(key=key), key
+
+    def delete(self, key):
+        self.deleted.append(key)
 ADMIN_READ = [browser("navigate", url="https://app.example/settings"), browser("screenshot", path="s.png"),
               browser("get_text", selector="main")]
 
@@ -169,14 +189,15 @@ class PersonaTest(unittest.TestCase):
         self.assertEqual(persona_check("admin", "Administrator"), "ok")
 
     def test_prompts_carry_the_safety_rules_and_their_persona(self):
-        kw = dict(region="us-east-1", secret_id="s", bucket="b", run_prefix="pr-1")
+        kw = dict(region="us-east-1", bucket="b", run_prefix="pr-1",
+                  handoff_script=login_handoff.script_for(HANDOFF_URL.format(key="0" * 32)))
         viewer = build_prompt("viewer", **kw)
         admin = build_prompt("admin", admin_pages=["https://app.example/settings"], **kw)
         for p in (viewer, admin):
             self.assertIn("SAFETY RULES", p)
             self.assertIn("Never click a control that saves, submits, deletes", p)
             self.assertIn('"persona_observed"', p)
-            self.assertIn('SecretId="s"', p)
+            self.assertIn(kw["handoff_script"], p)
         self.assertIn("NON-ADMIN", viewer)
         self.assertNotIn("interact where sensible", viewer)
         self.assertIn("  - https://app.example/settings", admin)
@@ -184,22 +205,21 @@ class PersonaTest(unittest.TestCase):
         self.assertNotIn("Explore every page", admin)
 
     def test_prompts_send_aws_calls_through_shell_not_the_code_interpreter(self):
-        # The AWS-managed code interpreter has no AWS credentials; `shell` has the harness role.
-        # STEP 0 used to say "use the code interpreter" and "never echo the password": every pass
-        # then made a failing code_interpreter call, and the second rule cannot be kept, because
-        # the browser's type action needs the password in the model's context.
-        kw = dict(region="us-east-1", secret_id="s", bucket="b", run_prefix="pr-1")
+        # The AWS-managed code interpreter has no AWS credentials; `shell` has the harness role, for the artifact
+        # upload (STEP 3). Since B4 the login is never read by the agent at all: STEP 0 names no secret store.
+        kw = dict(region="us-east-1", bucket="b", run_prefix="pr-1",
+                  handoff_script=login_handoff.script_for(HANDOFF_URL.format(key="0" * 32)))
         for p in (build_prompt("viewer", **kw), build_prompt("admin", admin_pages=["https://app.example/settings"], **kw)):
             step0 = p[p.index("STEP 0"):p.index("STEP 1")]
             step3 = p[p.index("STEP 3"):p.index("STEP 4")]
-            self.assertIn("run from `shell`", step0)
-            self.assertIn("get_secret_value", step0)
+            self.assertNotIn("get_secret_value", p)
+            self.assertIn("Do not read AWS Secrets Manager", step0)
             self.assertIn("from `shell`", step3)
             self.assertIn("s3://b/pr-1/", step3)
             for part in (step0, step3):
                 self.assertNotRegex(part, r"(?i)(use|with) the code interpreter")
             self.assertNotIn("never echo the password", step0)
-            self.assertIn("Don't repeat it anywhere else", step0)
+            self.assertIn("Do not type an email or a password", step0)  # B4: nothing to repeat; it never arrives
 
 
 def a_pass(persona, report, readonly="ok"):
@@ -263,6 +283,15 @@ class FakeHarness(FakeS3Lease):
 
     def invoke(self, FunctionName, InvocationType, Payload):
         req = json.loads(Payload)
+        if req.get("action") == "handoff":
+            self.events.append(("handoff", req["secret"]))
+            self._hk = getattr(self, "_hk", 0) + 1
+            key = f"handoff/{self._hk:032x}.json"
+            reply = {"ok": True, "url": HANDOFF_URL.format(key=f"{self._hk:032x}"), "key": key, "versionId": f"v-{req['secret']}"}
+            return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(reply).encode())}
+        if req.get("action") == "release-handoff":
+            self.events.append(("release-handoff", req["key"]))
+            return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps({"ok": True}).encode())}
         self.events.append(("rotate", req["secret"], req["signOut"]))
         if self.broker == "down":
             raise S3Error("ResourceNotFoundException", 404)
@@ -297,7 +326,7 @@ class FakeHarness(FakeS3Lease):
 
 
 class MainTwoPassTest(unittest.TestCase):
-    def run_main(self, admin_calls, extra=(), origins="https://app.example", env=None, fake=None):
+    def run_main(self, admin_calls, extra=(), origins="https://app.example", env=None, fake=None, handoff_factory=None):
         """origins=None passes no --allowed-origins; env sets (value) or clears (None) variables for the run."""
         import qa_agent
         import tempfile
@@ -318,6 +347,9 @@ class MainTwoPassTest(unittest.TestCase):
                     "--prior-report", prior, "--run-prefix", "pr-7",
                     *([] if origins is None else ["--allowed-origins", origins]), *extra]
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
+        if not hasattr(fake, "handoff"):
+            fake.handoff = FakeHandoff()
+        real_handoff, qa_agent.make_handoff = qa_agent.make_handoff, (handoff_factory or (lambda *a, **k: fake.handoff))
         for k, v in flags_env.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.stdout, self.stderr = io.StringIO(), io.StringIO()
@@ -326,6 +358,7 @@ class MainTwoPassTest(unittest.TestCase):
                 self.rc = qa_agent.main()
         finally:
             sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
+            qa_agent.make_handoff = real_handoff
             for k, v in saved.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         with open(gho) as g, open(out) as r:
@@ -337,8 +370,17 @@ class MainTwoPassTest(unittest.TestCase):
         self.assertEqual((viewer["actorId"], admin["actorId"]), ("ci-pipeline", "ci-pipeline-admin"))
         self.assertEqual(admin["runtimeSessionId"], viewer["runtimeSessionId"] + "-admin")
         vp, ap_ = (i["messages"][0]["content"][0]["text"] for i in (viewer, admin))
-        self.assertIn('SecretId="token-monitor-demo/login-creds-viewer"', vp)
-        self.assertIn('SecretId="token-monitor-demo/login-creds-qa-admin"', ap_)
+        # B4: one fresh handoff per pass, for that pass's login, in its prompt; both deleted after the passes.
+        (l1, s1, k1), (l2, s2, k2) = fake.handoff.issued
+        self.assertEqual((l1, s1, l2, s2), ("viewer", "token-monitor-demo/login-creds-viewer",
+                                            "admin", "token-monitor-demo/login-creds-qa-admin"))
+        self.assertIn(login_handoff.script_for(HANDOFF_URL.format(key=k1)), vp)
+        self.assertIn(login_handoff.script_for(HANDOFF_URL.format(key=k2)), ap_)
+        self.assertNotIn(k2, vp)
+        self.assertEqual(fake.handoff.deleted, [k1, k2])
+        for prompt in (vp, ap_):
+            self.assertNotIn("get_secret_value", prompt)
+            self.assertNotIn("login-creds", prompt)
         self.assertIn("  - https://app.example/settings", ap_)
         self.assertIn("s3://", ap_)
         self.assertIn("/pr-7/admin-pass/", ap_)
@@ -592,6 +634,7 @@ class MainHarnessLockTest(MainTwoPassTest):
         sys.argv = ["qa_agent.py", "--harness-arn", HARNESS_ARN, "--url", "https://app.example", "--allowed-origins",
                     "https://app.example", "--out", os.devnull, "--lock-wait", "0"]
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
+        real_handoff, qa_agent.make_handoff = qa_agent.make_handoff, (lambda *a, **k: FakeHandoff())
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 try:
@@ -600,6 +643,7 @@ class MainHarnessLockTest(MainTwoPassTest):
                     pass
         finally:
             sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
+            qa_agent.make_handoff = real_handoff
         self.assertNotIn(("delete", "ok"), fake.events)
         self.assertGreaterEqual(parse(fake.lease()["expiresAt"]), time.time() + invoke_hold.SPEC["harnessTimeoutSeconds"])
         self.assertIn(invoke_hold.SPEC["holdField"], fake.lease())
@@ -665,12 +709,14 @@ class MainRotationTest(MainTwoPassTest):
         sys.argv = ["qa_agent.py", "--harness-arn", HARNESS_ARN, "--url", "https://app.example", "--allowed-origins",
                     "https://app.example", "--out", os.devnull, "--lock-wait", "0"]
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
+        real_handoff, qa_agent.make_handoff = qa_agent.make_handoff, (lambda *a, **k: FakeHandoff())
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 rc = qa_agent.main()  # qa-session-id-fix: a failed harness call is reported (exit 4), not raised
             self.assertEqual(rc, qa_agent.EXIT_INVOKE_FAILED)
         finally:
             sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
+            qa_agent.make_handoff = real_handoff
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
@@ -1073,6 +1119,130 @@ class SessionIdFixTest(MainTwoPassTest):
         m = json.load(open(marker))
         self.assertEqual((m["ended"], m["invocations"]), (True, 1))
         self.assertIn("not started", m["reasons"][0])
+
+
+class SafeStreamHandoffTest(unittest.TestCase):
+    """B4: the early delete fires once, when the handoff script's tool result has arrived, never before."""
+    def stream(self, script, order):
+        def ev():
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockStart": {"contentBlockIndex": 1, "start": {"toolUse": {"name": "browser"}}}}
+            yield {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": json.dumps(
+                {"browser_input": {"action": {"type": "evaluate", "script": script}}})}}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 1}}
+            order.append("tool use emitted")
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            yield {"metadata": {}}
+            yield {"messageStart": {"role": "user"}}
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "{\"filled\": true}"}}}
+            order.append("tool result streamed")
+            yield {"messageStop": {"stopReason": "tool_result"}}
+            order.append("after tool result")
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {}}
+        return {"stream": ev()}
+
+    def test_it_fires_once_after_the_tool_result(self):
+        from qa_agent import safe_stream
+        order = []
+        safe_stream(self.stream(login_handoff.script_for(HANDOFF_URL.format(key="0" * 32)), order), [],
+                    after_handoff=lambda: order.append("DELETE"))
+        self.assertEqual(order, ["tool use emitted", "tool result streamed", "DELETE", "after tool result"])
+
+    def test_not_for_any_other_script(self):
+        from qa_agent import safe_stream
+        order = []
+        safe_stream(self.stream("document.title", order), [], after_handoff=lambda: order.append("DELETE"))
+        self.assertNotIn("DELETE", order)
+
+
+class BrokerHandoffProviderTest(unittest.TestCase):
+    class Lam:
+        def __init__(self, replies):
+            self.replies, self.calls = list(replies), []
+
+        def invoke(self, FunctionName, InvocationType, Payload):
+            self.calls.append(json.loads(Payload))
+            return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(self.replies.pop(0)).encode())}
+
+    def test_issue_prints_the_version_and_delete_runs_once(self):
+        import qa_agent
+        url = HANDOFF_URL.format(key="a" * 32)
+        lam = self.Lam([{"ok": True, "url": url, "key": "handoff/" + "a" * 32 + ".json", "versionId": "v7"}, {"ok": True}])
+        h = qa_agent.BrokerHandoff(lam, "qa-login-reset", "run-1")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            got = h.issue("viewer", "token-monitor-demo/login-creds-viewer")
+        self.assertEqual(got, (url, "handoff/" + "a" * 32 + ".json"))
+        self.assertIn("secret version v7", out.getvalue())
+        self.assertEqual(lam.calls[0], {"action": "handoff", "secret": "viewer", "runId": "run-1"})
+        h.delete(got[1]); h.delete(got[1])
+        self.assertEqual([c["action"] for c in lam.calls], ["handoff", "release-handoff"])
+
+    def test_a_refusal_raises(self):
+        import qa_agent
+        h = qa_agent.BrokerHandoff(self.Lam([{"ok": False, "error": "lease-not-yours"}, {"ok": False, "error": "no-lease"}]), "f", "r")
+        with self.assertRaises(RuntimeError):
+            h.issue("viewer", "s")
+        with self.assertRaises(RuntimeError):
+            h.delete("handoff/" + "b" * 32 + ".json")
+
+
+class LoginHandoffMainTest(MainTwoPassTest):
+    """B4 proposal test 4 (provider side): a handoff per pass, deleted however the pass ends; none, no sign-in."""
+    def test_the_real_provider_asks_the_broker_and_releases_each_key(self):
+        import qa_agent
+        fake = FakeHarness(ADMIN_READ)
+        made = {}
+        def factory(args, run_id):
+            made["run_id"] = run_id
+            return qa_agent.BrokerHandoff(fake, "qa-login-reset", run_id)
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake, handoff_factory=factory)
+        ev = [e for e in fake.events if e[0] in ("handoff", "release-handoff")]
+        self.assertEqual([e[0] for e in ev], ["handoff", "release-handoff", "handoff", "release-handoff"])
+        self.assertEqual([e[1] for e in ev if e[0] == "handoff"], ["viewer", "admin"])
+        self.assertEqual(made["run_id"], fake.invocations[0]["runtimeSessionId"])  # the lease's runId
+        self.assertIn("secret version v-viewer", self.stdout.getvalue())
+        self.assertEqual(flags["overall"], "PASS")
+
+    def test_the_handoff_is_deleted_even_when_the_pass_raises(self):
+        class Boom(FakeHarness):
+            def invoke_harness(self, **kw):
+                super().invoke_harness(**kw)
+                raise RuntimeError("stream reset")
+        fake = Boom(ADMIN_READ)
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual(len(fake.handoff.issued), 1)
+        self.assertEqual(fake.handoff.deleted, [fake.handoff.issued[0][2]])
+
+    def test_no_handoff_means_no_invocation_and_no_verdict(self):
+        fake = FakeHarness(ADMIN_READ)
+        fake.handoff = FakeHandoff(fail=True)
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual((self.rc, fake.invocations, flags["overall"]), (2, [], "UNKNOWN"))
+        self.assertIn("login handoff could not be issued", report["note"])
+        self.assertEqual(fake.handoff.deleted, [])
+
+    def test_a_handoff_that_fails_for_the_admin_pass_withholds_the_verdict(self):
+        class FailSecond(FakeHandoff):
+            def issue(self, login, secret_id):
+                if login == "admin":
+                    raise RuntimeError("down")
+                return super().issue(login, secret_id)
+        fake = FakeHarness(ADMIN_READ)
+        fake.handoff = FailSecond()
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual(len(fake.invocations), 1)
+        self.assertEqual((report["overall"], report["skipped_passes"]), ("UNKNOWN", ["admin"]))
+
+    def test_a_handoff_url_that_is_not_one_is_refused(self):
+        class Odd(FakeHandoff):
+            def issue(self, login, secret_id):
+                return "https://evil.example/x.json", "k"
+        fake = FakeHarness(ADMIN_READ)
+        fake.handoff = Odd()
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual((self.rc, fake.invocations), (2, []))
 
 
 class OwnLockHoldTest(MainTwoPassTest):
