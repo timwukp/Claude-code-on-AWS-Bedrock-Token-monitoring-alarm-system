@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-29: "做 (a)(b)(c)", relayed verbatim by the commander, the owner's team lead)
 - **Accepted-for:** e061cbeb87d77621cd32bde54b8c4597074c4698
-- **Status:** accepted
+- **Status:** shipped
 
 ## Files changed
 1. `ci-agent/fixtures/invoke_harness_shape.json` (new), `ci-agent/harness_shape.py` (new)

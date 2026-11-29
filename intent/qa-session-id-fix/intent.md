@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Date:** 2026-11-29
 - **Accepted-by:** Tim WU (2026-11-29: "做 (a)(b)(c)", relayed verbatim by the commander, the owner's team lead)
-- **Status:** accepted
+- **Status:** shipped
 
 ## Problem
 - **The live window of feature-53 part 2 (#136) never reached the harness.** Run 46251365307 set

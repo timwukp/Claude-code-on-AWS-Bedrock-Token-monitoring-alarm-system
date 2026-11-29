@@ -146,8 +146,8 @@ jobs:
       # QA personas (owner decision 2026-11-27). The login used to be an admin of the app, on a
       # Settings page that offers Save / Edit / Remove. Now a NON-admin account explores every page
       # (the API refuses it every admin write), and the admin account is used only for a read-only
-      # pass over the admin pages. Each secret holds {"url","email","password"}; both names must
-      # match the harness execution role's `token-monitor-demo/login-creds-*` read grant.
+      # pass over the admin pages. Each secret holds {"url","email","password"}. The agent never reads
+      # them (B4, ci-agent/qa_login_handoff_spec.json): each pass gets a 300 s login handoff instead.
       # QA_ADMIN_SECRET: '' skips the admin pass.
       QA_VIEWER_SECRET: token-monitor-demo/login-creds-viewer
       # The CI's own QA admin (feature-53): every run rotates its password, so it isn't the shared demo admin login people use.

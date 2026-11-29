@@ -156,5 +156,14 @@ export interface EnvConfig {
     readonly lockBucketName?: string;
     /** Request name (what the workflow passes, e.g. "viewer") -> the secret it rotates and the Cognito username. */
     readonly logins: Record<string, { readonly secretName: string; readonly username: string }>;
+    /** B4: the app origins (https://host, no wildcard) the browser fetches the login handoff from (bucket CORS). */
+    readonly handoffOrigins: readonly string[];
+    /** B4: the handoff bucket's name. Default: tums-qa-handoff-<account>. */
+    readonly handoffBucketName?: string;
+    /** B4: qa-login-fixture's NAMED, non-secret sign-in objects for eval_runner (e.g. the demo page's public login,
+     *  a deliberately wrong one). Exactly {email, password} each. None: no fixture function is deployed. */
+    readonly fixtures?: Record<string, { readonly email: string; readonly password: string }>;
+    /** B4: the principals (IAM ARNs) that may invoke qa-login-fixture. Empty by default: nobody, until the owner names them. */
+    readonly fixtureInvokers?: readonly string[];
   };
 }

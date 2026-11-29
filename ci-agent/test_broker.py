@@ -20,7 +20,8 @@ from qa_reset_broker import SPEC  # noqa: E402
 
 POOL = "us-east-1_TESTPOOL"
 MAP = {"viewer": {"secretId": "token-monitor-demo/login-creds-viewer", "username": "qa-viewer@example.test"},
-       "admin": {"secretId": "token-monitor-demo/login-creds", "username": "qa-admin@example.test"}}
+       "admin": {"secretId": "token-monitor-demo/login-creds-qa-admin", "username": "qa-admin@example.test"}}
+DEMO_SECRET = "token-monitor-demo/login-creds"  # the shared demo admin people sign in with: never rotated, never served
 NOW = 1_800_000_000.0
 
 
@@ -41,6 +42,31 @@ class FakeS3:
         if Key not in self.objects:
             raise AwsError("NoSuchKey", status=404)
         return {"Body": io.BytesIO(self.objects[Key]), "ETag": '"e1"'}
+
+    # B4: the handoff bucket's calls, recorded (bucket, key) so a test can tell it from the lease bucket.
+    def put_object(self, Bucket, Key, Body, ContentType=None, Tagging=None, **kw):
+        self.puts = getattr(self, "puts", []) + [(Bucket, Key)]
+        if getattr(self, "fail_put", None):
+            raise self.fail_put
+        self.objects[(Bucket, Key)] = Body if isinstance(Body, bytes) else Body.encode()
+        self.tags = getattr(self, "tags", {})
+        self.tags[(Bucket, Key)] = dict(kv.split("=", 1) for kv in (Tagging or "").split("&") if kv)
+        return {}
+
+    def get_object_tagging(self, Bucket, Key):
+        if (Bucket, Key) not in self.objects:
+            raise AwsError("NoSuchKey", status=404)
+        return {"TagSet": [{"Key": k, "Value": v} for k, v in getattr(self, "tags", {}).get((Bucket, Key), {}).items()]}
+
+    def delete_object(self, Bucket, Key):
+        self.deletes = getattr(self, "deletes", []) + [(Bucket, Key)]
+        self.objects.pop((Bucket, Key), None)
+        return {}
+
+    def generate_presigned_url(self, ClientMethod, Params, ExpiresIn):
+        self.presigns = getattr(self, "presigns", []) + [(ClientMethod, dict(Params), ExpiresIn)]
+        return (f"https://{Params['Bucket']}.s3.amazonaws.com/{Params['Key']}?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+                f"&X-Amz-Date=20261129T131357Z&X-Amz-Expires={ExpiresIn}&X-Amz-SignedHeaders=host&X-Amz-Signature=abc")
 
 
 class FakeSecrets:
@@ -114,7 +140,7 @@ class World:
     def __init__(self, lease_obj=lease()):
         self.calls = []
         self.s3, self.secrets, self.cognito = FakeS3(lease_obj), FakeSecrets(self.calls), FakeCognito(self.calls)
-        self.config = broker.Config(user_pool_id=POOL, bucket="qa-bucket", secret_map=MAP)
+        self.config = broker.Config(user_pool_id=POOL, bucket="qa-bucket", secret_map=MAP, handoff_bucket="handoff-bucket")
 
     def rotate(self, secret="viewer", run_id="run-1", sign_out=False, **kw):
         event = {"action": "rotate", "secret": secret, "runId": run_id, "signOut": sign_out, **kw}
@@ -122,9 +148,19 @@ class World:
                              clock=lambda: NOW, rng=random.Random(7))
 
 
+    def handoff(self, secret="viewer", run_id="run-1", **kw):
+        event = {"action": "handoff", "secret": secret, "runId": run_id, **kw}
+        return broker.handle(event, s3=self.s3, secrets=self.secrets, cognito=self.cognito, config=self.config,
+                             clock=lambda: NOW)
+
+    def release(self, key, run_id="run-1"):
+        return broker.handle({"action": "release-handoff", "key": key, "runId": run_id}, s3=self.s3,
+                             secrets=self.secrets, cognito=self.cognito, config=self.config, clock=lambda: NOW)
+
+
 class BrokerSpecTest(unittest.TestCase):
     def test_the_spec_is_the_single_source(self):
-        self.assertEqual((SPEC["spec"], SPEC["version"]), ("qa-reset-broker", 1))
+        self.assertEqual((SPEC["spec"], SPEC["version"]), ("qa-reset-broker", 2))  # v2: B4's handoff actions
         self.assertEqual(len(SPEC["checkOrder"]), 3)
         self.assertEqual([w.split("(")[0] for w in SPEC["writeOrder"]],
                          ["PutSecretValue", "AdminSetUserPassword", "AdminUserGlobalSignOut", "UpdateSecretVersionStage"])
@@ -289,6 +325,103 @@ class BrokerLeakTest(unittest.TestCase):
         self.assertFalse(any(w.cognito.last_password in r for r in logs.output))
 
 
+class BrokerHandoffTest(unittest.TestCase):
+    """B4 option B: the broker hands the current login to the browser through a 300 s presigned GET."""
+    KEY = r"handoff/[0-9a-f]{32}\.json"
+
+    def test_the_spec_names_the_actions_and_limits(self):
+        self.assertEqual(SPEC["actions"], ["rotate", "handoff", "release-handoff"])
+        self.assertIn("handoff-not-yours", SPEC["errors"])
+        self.assertFalse(SPEC["handoff"]["release"]["leaseChecked"])
+        self.assertEqual((SPEC["handoff"]["prefix"], SPEC["handoff"]["expiresSeconds"]), ("handoff/", 300))
+        self.assertIn(DEMO_SECRET, SPEC["handoff"]["neverServe"])
+
+    def test_a_handoff_writes_the_current_login_and_returns_only_a_presigned_url(self):
+        import re
+        w = World()
+        cur = w.secrets.current(MAP["viewer"]["secretId"])
+        out = w.handoff()
+        self.assertEqual(set(out), {"ok", "url", "key", "versionId"})
+        self.assertTrue(out["ok"])
+        self.assertRegex(out["key"], "^" + self.KEY + "$")
+        self.assertEqual(out["versionId"], w.secrets._staged(MAP["viewer"]["secretId"], "AWSCURRENT"))
+        self.assertEqual(w.s3.puts, [("handoff-bucket", out["key"])])  # the handoff bucket, never the lease bucket
+        self.assertEqual(json.loads(w.s3.objects[("handoff-bucket", out["key"])]),
+                         {"email": cur["email"], "password": cur["password"]})  # only these two fields
+        self.assertEqual(w.s3.presigns, [("get_object", {"Bucket": "handoff-bucket", "Key": out["key"]}, 300)])
+        self.assertIn(f"/{out['key']}?", out["url"])
+        self.assertNotIn(cur["password"], json.dumps(out))
+        self.assertNotEqual(w.handoff()["key"], out["key"])  # a random key every time
+
+    def test_a_handoff_is_refused_without_the_lease_or_a_known_secret_and_writes_nothing(self):
+        for w, call, err in ((World(lease_obj=None), lambda w: w.handoff(), "no-lease"),
+                             (World(lease_obj=lease("other")), lambda w: w.handoff(), "lease-not-yours"),
+                             (World(lease_obj=lease(expires=NOW - 1)), lambda w: w.handoff(), "lease-expired"),
+                             (World(), lambda w: w.handoff(secret="nobody"), "unknown-secret"),
+                             (World(), lambda w: w.handoff(run_id=""), "bad-request")):
+            self.assertEqual(call(w), {"ok": False, "error": err}, err)
+            self.assertEqual(getattr(w.s3, "puts", []), [], err)
+            self.assertEqual(getattr(w.s3, "presigns", []), [], err)
+
+    def test_the_shared_demo_admin_is_never_read_or_served(self):
+        w = World()
+        w.secrets._add(DEMO_SECRET, json.dumps({"email": "demo@x", "password": "demo-Aa1!"}), {"AWSCURRENT"})
+        w.config.secret_map = {**MAP, "demo": {"secretId": DEMO_SECRET, "username": "demo@x"}}
+        reads = []
+        real = w.secrets.get_secret_value
+        w.secrets.get_secret_value = lambda **kw: (reads.append(kw["SecretId"]), real(**kw))[1]
+        self.assertEqual(w.handoff(secret="demo"), {"ok": False, "error": "forbidden-secret"})
+        self.assertEqual((reads, getattr(w.s3, "puts", [])), ([], []))
+
+    def test_a_run_id_that_could_forge_the_tag_is_refused(self):
+        # handoff_store writes Tagging=runId=<runId>; "x&runId=other" would add a second, forged tag.
+        w = World(lease_obj=lease("x&runId=other"))
+        self.assertEqual(w.handoff(run_id="x&runId=other"), {"ok": False, "error": "write-failed"})
+        self.assertEqual(getattr(w.s3, "puts", []), [])
+
+    def test_the_password_is_in_no_reply_log_or_failure(self):
+        w = World()
+        pw = w.secrets.current(MAP["viewer"]["secretId"])["password"]
+        with self.assertLogs(broker.LOG, level="DEBUG") as logs:
+            broker.LOG.debug("start")
+            out = w.handoff()
+            w.s3.fail_put = AwsError("InternalError", f"could not store {pw}")
+            bad = w.handoff()
+        self.assertEqual(bad, {"ok": False, "error": "write-failed"})
+        self.assertFalse(any(pw in r for r in logs.output), logs.output)
+        self.assertNotIn(pw, json.dumps(out) + json.dumps(bad))
+
+    def test_each_handoff_object_is_tagged_with_its_run(self):
+        w = World()
+        key = w.handoff()["key"]
+        self.assertEqual(w.s3.tags[("handoff-bucket", key)], {"runId": "run-1"})
+
+    def test_release_deletes_only_its_own_runs_handoff_and_needs_no_lease(self):
+        # The commander: a lease can lapse before release, so release is checked by the object's runId tag.
+        w = World()
+        key = w.handoff()["key"]
+        self.assertEqual(w.release(key, run_id="other"), {"ok": False, "error": "handoff-not-yours"})
+        for bad in (LOCK_SPEC["key"], "handoff/../locks/ui-harness.json", "handoff/abc.json", "reports/x.json", ""):
+            self.assertEqual(w.release(bad), {"ok": False, "error": "bad-request"}, bad)
+        self.assertEqual(getattr(w.s3, "deletes", []), [])
+        del w.s3.objects[LOCK_SPEC["key"]]  # the lease has lapsed and gone
+        self.assertEqual(w.release(key), {"ok": True})
+        self.assertEqual(w.s3.deletes, [("handoff-bucket", key)])
+        self.assertEqual(w.release(key), {"ok": True})  # already gone: still ok, and nothing more deleted
+        self.assertEqual(w.s3.deletes, [("handoff-bucket", key)])
+
+    def test_the_client_calls(self):
+        lam = BrokerClientTest.FakeLambda(reply={"ok": True, "url": "https://u", "key": "handoff/k.json", "versionId": "v3"})
+        self.assertEqual(broker.call_handoff(lam, "qa-login-reset", "viewer", "run-1"),
+                         {"ok": True, "url": "https://u", "key": "handoff/k.json", "versionId": "v3"})
+        self.assertEqual(lam.calls[-1][2], {"action": "handoff", "secret": "viewer", "runId": "run-1"})
+        lam = BrokerClientTest.FakeLambda(reply={"ok": True})
+        self.assertEqual(broker.call_release_handoff(lam, "qa-login-reset", "handoff/k.json", "run-1"), {"ok": True})
+        self.assertEqual(lam.calls[-1][2], {"action": "release-handoff", "key": "handoff/k.json", "runId": "run-1"})
+        with self.assertRaises(broker.BrokerUnavailable):
+            broker.call_handoff(BrokerClientTest.FakeLambda(error=AwsError("ResourceNotFoundException")), "f", "viewer", "r")
+
+
 class BrokerClientTest(unittest.TestCase):
     class FakeLambda:
         def __init__(self, reply=None, error=None, function_error=None):
@@ -330,10 +463,17 @@ class BrokerLambdaWiringTest(unittest.TestCase):
     def test_lambda_handler_wires_clients_and_env_config(self):
         w = World()
         clients = {"s3": w.s3, "secretsmanager": w.secrets, "cognito-idp": w.cognito}
-        made = []
+        made, kwargs = [], {}
         real_client = getattr(sys.modules["boto3"], "client", None)
-        sys.modules["boto3"].client = lambda name, **k: (made.append(name), clients[name])[1]
-        env = {"QA_BROKER_USER_POOL_ID": POOL, "QA_BROKER_LOCK_BUCKET": "qa-bucket", "QA_BROKER_SECRET_MAP": json.dumps(MAP)}
+        sys.modules["boto3"].client = lambda name, **k: (made.append(name), kwargs.__setitem__(name, k), clients[name])[2]
+        class Cfg:
+            def __init__(self, **k):
+                self.kw = k
+        real_cfg = getattr(sys.modules["botocore.config"], "Config", None)
+        sys.modules["botocore.config"].Config = Cfg
+        self.addCleanup(lambda: setattr(sys.modules["botocore.config"], "Config", real_cfg))
+        env = {"QA_BROKER_USER_POOL_ID": POOL, "QA_BROKER_LOCK_BUCKET": "qa-bucket", "QA_BROKER_SECRET_MAP": json.dumps(MAP),
+               "QA_BROKER_HANDOFF_BUCKET": "handoff-bucket"}
         saved = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         real_clock = broker.time.time
@@ -347,9 +487,12 @@ class BrokerLambdaWiringTest(unittest.TestCase):
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
         self.assertTrue(out["ok"], out)
         self.assertEqual(sorted(made), ["cognito-idp", "s3", "secretsmanager"])
+        # B4: presigned URLs must be SigV4 (X-Amz-Expires): botocore's default S3 presign is SigV2 (an absolute Expires).
+        self.assertEqual(kwargs["s3"]["config"].kw.get("signature_version"), "s3v4")
 
     def test_a_missing_env_setting_fails_loudly(self):
-        saved = {k: os.environ.pop(k, None) for k in ("QA_BROKER_USER_POOL_ID", "QA_BROKER_LOCK_BUCKET", "QA_BROKER_SECRET_MAP")}
+        saved = {k: os.environ.pop(k, None) for k in ("QA_BROKER_USER_POOL_ID", "QA_BROKER_LOCK_BUCKET", "QA_BROKER_SECRET_MAP",
+                                                      "QA_BROKER_HANDOFF_BUCKET")}
         try:
             with self.assertRaises(KeyError):
                 broker.Config.from_env()
