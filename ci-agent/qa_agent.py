@@ -32,6 +32,7 @@ import re
 import secrets
 import sys
 import time
+import traceback
 from collections import Counter
 from urllib.parse import urljoin, urlparse
 
@@ -39,6 +40,13 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 from harness_lock import HeldLease, LockBusy
+from harness_shape import preflight_problem
+try:  # botocore's own class in CI; a stand-in when the SDK is stubbed (the tests)
+    from botocore.exceptions import ParamValidationError
+except ImportError:  # pragma: no cover - exercised only without botocore
+    class ParamValidationError(ValueError):
+        def __init__(self, report="", **kw):
+            super().__init__(report)
 from invoke_hold import (HoldingLock, HoldNotConfirmed, InvokeGuard, StreamEnd, busy_message, may_release,
                          write_marker)
 from qa_reset_broker import BrokerUnavailable, call_rotate
@@ -522,9 +530,15 @@ def run_pass(client, harness_arn: str, session_id: str, actor_id: str, prompt: s
         try:
             resp = client.invoke_harness(harnessArn=harness_arn, runtimeSessionId=session_id, actorId=actor_id,
                                          messages=messages)
-        except Exception as e:  # the invocation may have started anyway: not ended
-            end.fail(e)
-            guard.finish(slot, end.result())
+        except Exception as e:
+            if type(e) is ParamValidationError:
+                # botocore refused it before sending anything (qa-session-id-fix (c)): it never started.
+                guard.refused_before_sending = e  # main() labels by origin, not by type
+                guard.finish(slot, {"ended": True, "stopReason": None, "kinds": "",
+                                    "why": "not started: botocore rejected it before sending (ParamValidationError)"})
+            else:  # the invocation may have started anyway: not ended
+                end.fail(e)
+                guard.finish(slot, end.result())
             raise
         out = safe_stream(resp, tool_calls, end)
         r = end.result()
@@ -657,6 +671,39 @@ def merge_reports(passes: list) -> dict:
     return merged
 
 
+EXIT_NOT_STARTED = 3    # botocore refused the harness call before sending it (ParamValidationError)
+EXIT_INVOKE_FAILED = 4  # a harness call raised: it may have started; the lease is kept to its hold
+EXIT_STAGE_ERROR = 5    # the stage failed with no harness call in doubt (a bug, or an error before any call)
+
+
+def harness_call_failed(out_path: str, error: Exception, guard=None) -> int:
+    """The step runs under continue-on-error, so its exit code alone colours nothing (run #251 showed "success" for a
+    call that never left the runner). Say what happened, write an UNKNOWN report and `harness_call`, which the
+    workflow's "Fail check if the harness call failed" step turns red, and exit with a code of its own."""
+    # Labelled by what the guard recorded (review): not-started only for the exception invoke() marked as refused
+    # before sending; failed only when a recorded invocation didn't end; anything else is a stage error.
+    traceback.print_exc(file=sys.stderr)
+    first = (str(error).strip().splitlines() or [""])[-1][:200]
+    ends = list(getattr(guard, "ends", None) or [])
+    if guard is not None and getattr(guard, "refused_before_sending", None) is error:
+        kind, code = "not-started", EXIT_NOT_STARTED
+        what = f"the harness call never started: botocore refused it before sending ({type(error).__name__}: {first})"
+    elif any(not e.get("ended") for e in ends):
+        kind, code = "failed", EXIT_INVOKE_FAILED
+        what = f"a harness call failed and may have started ({type(error).__name__}: {first})"
+    else:
+        kind, code = "error", EXIT_STAGE_ERROR
+        what = f"the QA stage failed with no harness call in doubt ({type(error).__name__}: {first})"
+    print(f"::error::{what}", flush=True)
+    with open(out_path, "w") as f:
+        json.dump({"overall": "UNKNOWN", "pages_tested": 0, "findings": [], "harness_call": kind, "note": what}, f, indent=2)
+    gho = os.environ.get("GITHUB_OUTPUT")
+    if gho:
+        with open(gho, "a") as f:
+            f.write(f"overall=UNKNOWN\nblocking=false\nprogress=true\nfixed=0\nfindings=0\nharness_call={kind}\n")
+    return code
+
+
 def refuse_target(out_path: str, problem: str) -> int:
     """Stop before any harness call. The report is UNKNOWN (the workflow reddens on it), nothing is
     published to S3 (the next round's prior report stays as it was), and no Bug-Fix stage starts."""
@@ -710,6 +757,18 @@ def main() -> int:
     if problem:
         return refuse_target(args.out, problem)
 
+    # qa-session-id-fix (b): every planned invocation must pass InvokeHarness's constraints (botocore's and the
+    # service's) before the lease is taken or adopted and before any password rotates. The live window's run
+    # 46251365307 rotated both passwords and held the lease 61 min for a call botocore refused before sending.
+    planned = [(session_id, "ci-pipeline")]
+    if args.admin_secret_id and admin_pages:
+        planned.append((f"{session_id}-admin", "ci-pipeline-admin"))
+    for sid, actor in planned:
+        problem = preflight_problem({"harnessArn": args.harness_arn, "runtimeSessionId": sid, "actorId": actor,
+                                     "messages": []})
+        if problem:
+            return refuse_target(args.out, f"the harness would refuse this invocation: {problem}")
+
     rotation = os.environ.get("QA_ROTATION") or DEFAULT_ROTATION
     if rotation not in ("broker", "manual"):
         return refuse_target(args.out, f"QA_ROTATION={rotation!r} is neither 'broker' nor 'manual'")
@@ -744,6 +803,8 @@ def main() -> int:
             if problem:
                 return refuse_target(args.out, f"could not rotate the QA passwords ({problem})")
         return run_stage(args, session_id, admin_pages, lock, rotation, guard)
+    except Exception as e:  # noqa: BLE001 — a KeyboardInterrupt (a cancel) still propagates, by design
+        return harness_call_failed(args.out, e, guard)
     finally:
         ended = guard.ended()
         if args.ended_marker:
@@ -926,6 +987,7 @@ def run_stage(args, session_id: str, admin_pages: list, lock, rotation: str = DE
     if gho:
         with open(gho, "a") as f:
             f.write(f"overall={report.get('overall') or 'UNKNOWN'}\n")
+            f.write("harness_call=ok\n")
             f.write(f"blocking={'true' if blocking else 'false'}\n")
             f.write(f"progress={'true' if progress else 'false'}\n")
             f.write(f"fixed={fixed}\n")

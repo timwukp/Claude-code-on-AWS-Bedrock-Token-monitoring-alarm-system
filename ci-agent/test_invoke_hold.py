@@ -269,6 +269,7 @@ class BusyMessageTest(unittest.TestCase):
         self.assertIn("qa-ci-9-1", msg)
         self.assertIn("2026-11-29T01:00:00Z", msg)
         self.assertIn("may still be running", msg)
+        self.assertNotIn("ended or was cancelled", msg)  # live window: the holder was still running
         self.assertNotIn("may still be running", ih.busy_message({"owner": "ci:9", "runId": "r", "expiresAt": "t"}))
         self.assertIn("could not be read", ih.busy_message(None))
 

@@ -6,6 +6,20 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Fixed — a QA session id the harness accepts (feature-53 part 2 follow-up, qa-session-id-fix)
+- **`QA_SESSION_ID` was 19 characters; InvokeHarness needs 33-100.** The first live run of the lease (run 46251365307)
+  rotated both QA passwords and took the lease, then botocore refused the call before sending it, and the hold kept the
+  lease for 61 minutes. The id is now `qa-ci-run-<run>-attempt-<n>-ui-harness-lease` (48 characters today).
+- **`qa_agent.py` checks every planned invocation against InvokeHarness's constraints** (botocore 1.43.120's model,
+  vendored in `ci-agent/fixtures/invoke_harness_shape.json`) before it takes or adopts the lease and before any
+  rotation, and refuses the run otherwise.
+- **A call botocore refused before sending (`ParamValidationError`) counts as not started**, so the lease is released at
+  once. Every other error still means the invocation may have started.
+- **The test fake validates every call** the way botocore and the service split it, so this class of bug fails offline.
+- **A harness call that failed or never started now turns the job red under its own name** (exit 3 not started, 4 failed,
+  5 stage error; output `harness_call`; step "Fail check if the harness call failed"). The QA step runs under `continue-on-error`, so it had shown green.
+- The lease renewer keeps the lease's `owner`, and the busy message no longer says the holder ended. (PR #138)
+
 ### Added — the QA reset broker as code: a CDK stack deployed before any workflow calls it (feature-53 part 1, qa-reset-broker-infra)
 - **`Tums-<env>-QaBroker`** (`infra/lib/stacks/qa-broker-stack.ts`), synthesised when the env file sets `qaBroker`. It
   holds the `qa-login-reset` Lambda, its role (reset passwords in the dev pool only, write the two QA login secrets,

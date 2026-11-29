@@ -176,9 +176,11 @@ class HoldingLock(HarnessLock):
         return json.dumps(body).encode()
 
 
-def holding_from_state(s3, bucket: str, state: dict, hold_until: float = 0.0, clock=time.time, sleep=time.sleep):
-    """The renewer's HoldingLock for the lease the state file describes."""
-    lk = HoldingLock(s3, bucket, "", state["runId"], clock=clock, sleep=sleep)
+def holding_from_state(s3, bucket: str, state: dict, hold_until: float = 0.0, clock=time.time, sleep=time.sleep,
+                       owner: str = ""):
+    """The renewer's HoldingLock for the lease the state file describes. `owner` is written into the lease (the state
+    file doesn't carry it: its fields are harness_lock.py's, which ships in the broker's Lambda)."""
+    lk = HoldingLock(s3, bucket, owner, state["runId"], clock=clock, sleep=sleep)
     lk.etag, lk.lost = state["etag"], bool(state["lost"])
     lk.acquired_at, lk.last_renewed_at = parse(state["acquiredAt"]), parse(state["lastRenewedAt"])
     lk.hold_until = hold_until or 0.0
@@ -219,7 +221,7 @@ def busy_message(holder) -> str:
     who = f"run {holder.get('runId')} ({holder.get('owner')})"
     if holder.get(SPEC["holdField"]):
         return (f"lease held until {holder.get('expiresAt')} by {who}, kept for a harness invocation that may still be "
-                f"running (that run ended or was cancelled before its harness was confirmed finished)")
+                f"running")
     return f"lease held until {holder.get('expiresAt')} by {who}"
 
 

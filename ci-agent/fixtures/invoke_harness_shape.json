@@ -1,0 +1,98 @@
+{
+  "spec": "invoke-harness-input-shape",
+  "version": 1,
+  "source": {
+    "package": "botocore",
+    "version": "1.43.120",
+    "wheel_sha256": "7f54674f26f0d9a500bf44a1f858e88b70b03c82b2aca385ddf51f6e968bfd01",
+    "model": "botocore/data/bedrock-agentcore/2024-02-28/service-2.json.gz",
+    "model_sha256": "b10487bef59decdb8c4994fd21a6ecdbfa43468854a0ea0a1c65a8ffe2623032",
+    "why_this_version": "the version .github/workflows/ui-qa-agent.yml pins (boto3==1.43.120 -> botocore 1.43.120)"
+  },
+  "operation": "InvokeHarness",
+  "required": [
+    "harnessArn",
+    "runtimeSessionId",
+    "messages"
+  ],
+  "members": {
+    "harnessArn": {
+      "type": "string",
+      "pattern": "arn:([^:]+)?:bedrock-agentcore:[a-z0-9-]+:[0-9]{12}:harness/[a-zA-Z][a-zA-Z0-9_]{0,39}-[a-zA-Z0-9]{10}"
+    },
+    "qualifier": {
+      "type": "string",
+      "pattern": "[a-zA-Z][a-zA-Z0-9_]{0,47}"
+    },
+    "runtimeSessionId": {
+      "type": "string",
+      "min": 33,
+      "max": 100,
+      "pattern": "[a-zA-Z0-9][a-zA-Z0-9-_]*"
+    },
+    "runtimeUserId": {
+      "type": "string"
+    },
+    "traceParent": {
+      "type": "string",
+      "min": 0,
+      "max": 1024
+    },
+    "traceState": {
+      "type": "string",
+      "min": 0,
+      "max": 512
+    },
+    "traceId": {
+      "type": "string",
+      "min": 0,
+      "max": 1024
+    },
+    "baggage": {
+      "type": "string",
+      "min": 0,
+      "max": 8192
+    },
+    "messages": {
+      "type": "list"
+    },
+    "model": {
+      "type": "structure"
+    },
+    "systemPrompt": {
+      "type": "list"
+    },
+    "tools": {
+      "type": "list"
+    },
+    "skills": {
+      "type": "list"
+    },
+    "allowedTools": {
+      "type": "list"
+    },
+    "maxIterations": {
+      "type": "integer"
+    },
+    "maxTokens": {
+      "type": "integer"
+    },
+    "timeoutSeconds": {
+      "type": "integer"
+    },
+    "actorId": {
+      "type": "string"
+    }
+  },
+  "clientSideChecks": [
+    "required",
+    "unknown",
+    "type",
+    "min"
+  ],
+  "serverSideChecks": [
+    "max",
+    "pattern"
+  ],
+  "checksEvidence": "botocore 1.43.120 ParamValidator, 2026-11-29: refuses a missing required member, an unknown member, a wrong type and a string shorter than min (runtimeSessionId of 19: 'Invalid length ... valid min length: 33'); accepts a 101-char runtimeSessionId, a runtimeSessionId starting with '-', and harnessArn 'arn'. Those reach the service, which validates them."
+}

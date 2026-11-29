@@ -76,11 +76,17 @@ def renewer_pid(state_path: str) -> int:
         return int(read_state(state_path).get("pid") or 0)
 
 
-def beat(s3, bucket: str, state_path: str, clock=time.time):
+def lock_owner() -> str:
+    """The lease's `owner`, the same in acquire and in the renewer: the CI run, or QA_LOCK_OWNER, or 'manual'."""
+    run = os.environ.get("GITHUB_RUN_ID")
+    return f"ci:{run}" if run else (os.environ.get("QA_LOCK_OWNER") or "manual")
+
+
+def beat(s3, bucket: str, state_path: str, clock=time.time, owner: str = ""):
     """One renewer beat: renew with the latest ETag, keeping expiresAt >= the requested hold, and record the result.
     (alive, renewed): alive is False once the lease is lost; renewed says this beat's write reached S3."""
     st = read_state(state_path)
-    lk = holding_from_state(s3, bucket, st, hold_until=read_hold(state_path) or 0.0, clock=clock)
+    lk = holding_from_state(s3, bucket, st, hold_until=read_hold(state_path) or 0.0, clock=clock, owner=owner)
     before = lk.last_renewed_at
     alive = lk.beat_once()
     write_state(state_path, _state_of(lk, st["pid"]))
@@ -157,7 +163,7 @@ def s3_factory(region: str, run_id: str, env=os.environ, make_client=None, sts=N
     return (lambda: client), "inherited credentials"
 
 
-def hold(factory, bucket: str, state_path: str, clock=time.time, sleep=time.sleep, stop=None) -> int:
+def hold(factory, bucket: str, state_path: str, clock=time.time, sleep=time.sleep, stop=None, owner: str = "") -> int:
     """The renewer loop: one beat every renewEverySeconds until SIGTERM or the lease is lost, and one at once when
     qa_agent.py asks for a longer hold (it checks every second). A beat whose client can't be built is skipped: the
     state file keeps its last renewal, so qa_agent.py sees the lease go stale on time, and an unapplied hold is tried
@@ -177,7 +183,7 @@ def hold(factory, bucket: str, state_path: str, clock=time.time, sleep=time.slee
                 print(f"— beat skipped: {e}", flush=True)
                 s3 = None
             if s3 is not None:
-                alive, renewed = beat(s3, bucket, state_path, clock=clock)
+                alive, renewed = beat(s3, bucket, state_path, clock=clock, owner=owner)
                 if not alive:
                     print("lease lost; renewer stopping", flush=True)
                     return 1
@@ -266,10 +272,8 @@ def main(argv=None) -> int:
     import boto3
     bucket = _bucket(args.bucket)
     if args.cmd == "acquire":
-        run = os.environ.get("GITHUB_RUN_ID")
-        owner = f"ci:{run}" if run else (os.environ.get("QA_LOCK_OWNER") or "manual")
         try:
-            st = acquire(boto3.client("s3", region_name=args.region), bucket, args.run_id, args.state, args.wait, owner)
+            st = acquire(boto3.client("s3", region_name=args.region), bucket, args.run_id, args.state, args.wait, lock_owner())
         except LockBusy as e:
             print(f"::error::the UI harness is busy: {busy_message(e.holder)}; waited {args.wait:.0f} s", flush=True)
             return 2
@@ -278,7 +282,7 @@ def main(argv=None) -> int:
     if args.cmd == "hold":
         factory, how = s3_factory(args.region, read_state(args.state)["runId"])
         print(f"— renewer started ({how})", flush=True)
-        return hold(factory, bucket, args.state)
+        return hold(factory, bucket, args.state, owner=lock_owner())
     if not os.path.exists(args.state):
         print(f"— no lease state at {args.state}: the lease was never taken, so nothing signed in; nothing to {args.cmd}",
               flush=True)
