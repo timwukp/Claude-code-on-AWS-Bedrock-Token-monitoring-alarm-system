@@ -17,6 +17,25 @@ are grouped by development milestone rather than strict semver releases.
   no-lease probe that writes nothing.
 - **Nothing calls the broker yet**, so merging and deploying this changes no QA run. (PR #134)
 
+### Security — one signed-in QA run at a time, and QA passwords that die with their run (feature-53 part 2, qa-run-lock-and-rotation)
+- **One S3 lease per run** (`ci-agent/harness_lock_spec.json`). The workflow takes it before the deploy, a renewer
+  holds it through the QA and Bug-Fix steps, and it is released in an `if: always()` step. A second run waits, then
+  stops as "harness busy" before any harness call.
+- **A reset broker** (`ci-agent/qa_reset_broker_spec.json`) rotates both QA logins inside the lease, before the passes
+  and again with sign-out after them, also on failure. It acts only for the lease's `runId`, writes AWSPENDING before
+  Cognito and moves AWSCURRENT last, and never lets the password reach a reply, log or exception.
+- **Long runs keep valid credentials.** The lease renewer refreshes its own through the job's OIDC token, because a
+  job's first credentials last one hour and the job may run 150 minutes. The always() closing steps take fresh ones
+  first, so rotate-after never runs on expired credentials.
+- **CI signs in as its own QA admin** (`token-monitor-demo/login-creds-qa-admin`), because every run rotates the
+  admin password. The shared demo admin login stays for people and is never rotated.
+- **The lease outlasts the harness invocations it covers** (`ci-agent/invoke_hold_spec.json`). Before each
+  invocation it is extended to the harness timeout and read back; the release step deletes it only after every
+  stream ended normally, and otherwise leaves it to lapse. A newer push queues behind a running QA job instead of
+  cancelling it.
+- **A broker outage fails closed.** The kill switch `QA_ROTATION=manual` skips the broker; the owner then rotates by
+  hand. The broker itself is part 1's (qa-reset-broker-infra). (PR #136)
+
 ### Fixed — the QA prompt sends AWS calls through `shell` and gives a login step the agent can follow (feature-52, qa-prompt-matches-skill)
 - STEP 0 told the agent to read the login secret with the code interpreter, which has no AWS credentials. Every pass
   made one failing code_interpreter call before reading it from `shell`. STEP 0 now says `shell`.

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Read-only check after `cdk deploy Tums-<env>-QaBroker` (feature-53). Deploying is CDK's job; this only reads.
+# Check after `cdk deploy Tums-<env>-QaBroker` (feature-53). Deploying is CDK's job. This reads, plus ONE broker invoke
+# on its refusal path (step 3), which writes nothing. Run it only while no UI harness lease is held.
 #
 #   ./scripts/verify-qa-broker.sh [env]          # env defaults to dev; the pool is tums-<env>
 #
-# 1. IAM simulation: the broker role and the CI role each get exactly the decisions below (a 200 is not success).
-# 2. The function is Active and its last update succeeded.
+# 1. IAM simulation: the broker role and the CI role each get exactly the decisions below (a 200 is not success),
+#    including NO write on the shared demo admin's secret (the shared login people use is never rotated).
+# 2. The function is Active and its last update succeeded, and its QA_BROKER_USER_POOL_ID is the tums-<env> pool.
 # 3. A probe with a runId that holds no lease must answer {"ok": false, "error": "no-lease"}: the broker checks the
 #    lease first, so this probe writes nothing and signs nobody in.
 # Prints no account ID, no ARN and no password. Exits non-zero on the first unexpected answer.
@@ -17,7 +19,8 @@ BROKER_ROLE=qa-login-reset-role         # ... QA_BROKER_ROLE
 CI_ROLE=GitHubActionsUITestRole         # ... qaBroker.ciRoleName in the env file
 LOCK_KEY=locks/ui-harness.json          # ci-agent/harness_lock_spec.json: key
 VIEWER_SECRET=token-monitor-demo/login-creds-viewer
-ADMIN_SECRET=token-monitor-demo/login-creds
+ADMIN_SECRET=token-monitor-demo/login-creds-qa-admin
+DEMO_SECRET=token-monitor-demo/login-creds   # the shared demo admin login people use: the broker must have NO grant on it
 
 ACCT=$(aws sts get-caller-identity --query Account --output text)
 BUCKET="token-monitor-qa-reports-$ACCT"
@@ -27,6 +30,7 @@ POOL=$(aws cognito-idp list-user-pools --max-results 50 --region "$REGION" \
 POOL_ARN="arn:aws:cognito-idp:$REGION:$ACCT:userpool/$POOL"
 V_ARN=$(aws secretsmanager describe-secret --secret-id "$VIEWER_SECRET" --region "$REGION" --query ARN --output text)
 A_ARN=$(aws secretsmanager describe-secret --secret-id "$ADMIN_SECRET" --region "$REGION" --query ARN --output text)
+D_ARN=$(aws secretsmanager describe-secret --secret-id "$DEMO_SECRET" --region "$REGION" --query ARN --output text)
 FN_ARN="arn:aws:lambda:$REGION:$ACCT:function:$FN"
 OUT=$(mktemp "${TMPDIR:-/tmp}/verify-qa-broker.XXXXXX")
 trap 'rm -f "$OUT"' EXIT
@@ -46,6 +50,8 @@ simulate "$BROKER_ROLE" cognito-idp:AdminUserGlobalSignOut "$POOL_ARN" allowed
 simulate "$BROKER_ROLE" cognito-idp:AdminDeleteUser "$POOL_ARN" implicitDeny
 simulate "$BROKER_ROLE" secretsmanager:PutSecretValue "$V_ARN" allowed
 simulate "$BROKER_ROLE" secretsmanager:UpdateSecretVersionStage "$A_ARN" allowed
+simulate "$BROKER_ROLE" secretsmanager:PutSecretValue "$D_ARN" implicitDeny
+simulate "$BROKER_ROLE" secretsmanager:UpdateSecretVersionStage "$D_ARN" implicitDeny
 simulate "$BROKER_ROLE" s3:GetObject "arn:aws:s3:::$BUCKET/$LOCK_KEY" allowed
 simulate "$BROKER_ROLE" s3:PutObject "arn:aws:s3:::$BUCKET/$LOCK_KEY" implicitDeny
 simulate "$CI_ROLE" lambda:InvokeFunction "$FN_ARN" allowed
@@ -56,6 +62,10 @@ STATE=$(aws lambda get-function-configuration --function-name "$FN" --region "$R
   --query '[State,LastUpdateStatus,Runtime,Handler]' --output text)
 echo "function: $STATE"
 [ "$STATE" = "$(printf 'Active\tSuccessful\tpython3.12\tqa_reset_broker.lambda_handler')" ] || fails=$((fails + 1))
+FN_POOL=$(aws lambda get-function-configuration --function-name "$FN" --region "$REGION" \
+  --query 'Environment.Variables.QA_BROKER_USER_POOL_ID' --output text)
+echo "function pool: $([ "$FN_POOL" = "$POOL" ] && echo "tums-$ENV_NAME (ok)" || echo "NOT tums-$ENV_NAME")"
+[ "$FN_POOL" = "$POOL" ] || fails=$((fails + 1))
 
 aws lambda invoke --function-name "$FN" --region "$REGION" --cli-binary-format raw-in-base64-out \
   --payload '{"action":"rotate","secret":"viewer","runId":"verify-probe-no-lease","signOut":false}' "$OUT" >/dev/null

@@ -4,7 +4,11 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
+import tempfile
+import threading
+import time
 import types
 import unittest
 
@@ -20,6 +24,11 @@ from qa_agent import (  # noqa: E402
     persona_check, safe_stream, target_problem,
 )
 from bugfix_agent import diff_is_confined, diff_paths, extract_diff  # noqa: E402
+import harness_lock  # noqa: E402
+import invoke_hold  # noqa: E402
+from harness_lock import SPEC, HarnessLock, fmt, parse  # noqa: E402
+from invoke_hold import HoldingLock  # noqa: E402
+from test_harness_lock import Clock, FakeS3Lease, S3Error  # noqa: E402  (the lease fakes live with the lease tests)
 
 
 class NormalizeReportTest(unittest.TestCase):
@@ -229,30 +238,55 @@ def tool_events(*calls):
         yield {"contentBlockStop": {"contentBlockIndex": i}}
 
 
-class FakeHarness:
-    """Stands in for boto3's bedrock-agentcore and s3 clients; records what main() asked for."""
-    def __init__(self, admin_calls):
-        self.invocations, self.admin_calls, self.uploads = [], admin_calls, 0
+def as_message(events, stop="end_turn"):
+    """Frame events the way a real InvokeHarness stream does: messageStart ... messageStop(stop), then metadata
+    (invoke_hold_spec.json: evidence). stop=None leaves the stream cut off after the content."""
+    yield {"messageStart": {"role": "assistant"}}
+    yield from events
+    if stop is not None:
+        yield {"messageStop": {"stopReason": stop}}
+        yield {"metadata": {"usage": {"inputTokens": 1, "outputTokens": 1}}}
+
+
+class FakeHarness(FakeS3Lease):
+    """Stands in for boto3's bedrock-agentcore, s3 and lambda clients; records what main() asked for. The lambda
+    client is the reset broker: `broker` is "ok", "refuse" or "down". `stop` is the stream's last stopReason
+    (None: the stream is cut off with no messageStop)."""
+    def __init__(self, admin_calls, broker="ok", stop="end_turn"):
+        super().__init__()
+        self.invocations, self.admin_calls, self.uploads, self.broker, self.stop = [], admin_calls, 0, broker, stop
+        self.expires_at_invoke = []  # the lease's expiresAt at each invoke_harness
+
+    def invoke(self, FunctionName, InvocationType, Payload):
+        req = json.loads(Payload)
+        self.events.append(("rotate", req["secret"], req["signOut"]))
+        if self.broker == "down":
+            raise S3Error("ResourceNotFoundException", 404)
+        reply = {"ok": True, "versionId": "v1"} if self.broker == "ok" else {"ok": False, "error": "lease-not-yours"}
+        return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(reply).encode())}
 
     def invoke_harness(self, **kw):
+        self.events.append(("invoke", "lease held" if self.lease() else "NO LEASE"))
         self.invocations.append(kw)
+        self.expires_at_invoke.append(parse(self.lease()["expiresAt"]) if self.lease() else None)
         admin = kw["runtimeSessionId"].endswith("-admin")
         calls = ADMIN_LOGIN + self.admin_calls if admin else ADMIN_LOGIN + [browser("click", selector="th button")]
         body = {"overall": "PASS", "pages_tested": 1 if admin else 10, "findings": [],
                 "persona_observed": "admin" if admin else "non-admin"}
         text = "explored. " * 60 + "```json\n" + json.dumps(body) + "\n```"
-        return {"stream": list(tool_events(*calls)) + [{"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": text}}}]}
+        return {"stream": list(as_message(list(tool_events(*calls)) + [
+            {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": text}}}], stop=self.stop))}
 
     def upload_file(self, *a):
         self.uploads += 1
 
 
 class MainTwoPassTest(unittest.TestCase):
-    def run_main(self, admin_calls, extra=(), origins="https://app.example", env=None):
+    def run_main(self, admin_calls, extra=(), origins="https://app.example", env=None, fake=None):
         """origins=None passes no --allowed-origins; env sets (value) or clears (None) variables for the run."""
         import qa_agent
         import tempfile
-        fake = FakeHarness(admin_calls)
+        fake = fake or FakeHarness(admin_calls)
         d = tempfile.mkdtemp()
         prior = os.path.join(d, "prior.json")
         with open(prior, "w") as f:
@@ -260,7 +294,9 @@ class MainTwoPassTest(unittest.TestCase):
                                     {"id": "admin-F-02", "summary": "admin thing", "severity": "LOW", "persona": "admin"}]}, f)
         out, gho = os.path.join(d, "r.json"), os.path.join(d, "gho")
         argv, client, cfg = sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig
-        flags_env = {"GITHUB_OUTPUT": gho, "QA_URL_ALLOWLIST": None, "TARGET_URL": None, **(env or {})}
+        flags_env = {"GITHUB_OUTPUT": gho, "QA_URL_ALLOWLIST": None, "TARGET_URL": None, "QA_LOCK_WAIT": "0",
+                     "GITHUB_RUN_ID": None, "QA_LOCK_OWNER": None, "QA_ROTATION": None, "QA_BROKER_FUNCTION": None,
+                     **(env or {})}
         saved = {k: os.environ.get(k) for k in flags_env}
         url_args = [] if any(a == "--url" for a in extra) else ["--url", "https://app.example"]
         sys.argv = ["qa_agent.py", "--harness-arn", "arn", *url_args, "--out", out,
@@ -269,8 +305,9 @@ class MainTwoPassTest(unittest.TestCase):
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
         for k, v in flags_env.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.stdout = io.StringIO()
         try:
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(io.StringIO()):
                 self.rc = qa_agent.main()
         finally:
             sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
@@ -286,7 +323,7 @@ class MainTwoPassTest(unittest.TestCase):
         self.assertEqual(admin["runtimeSessionId"], viewer["runtimeSessionId"] + "-admin")
         vp, ap_ = (i["messages"][0]["content"][0]["text"] for i in (viewer, admin))
         self.assertIn('SecretId="token-monitor-demo/login-creds-viewer"', vp)
-        self.assertIn('SecretId="token-monitor-demo/login-creds"', ap_)
+        self.assertIn('SecretId="token-monitor-demo/login-creds-qa-admin"', ap_)
         self.assertIn("  - https://app.example/settings", ap_)
         self.assertIn("s3://", ap_)
         self.assertIn("/pr-7/admin-pass/", ap_)
@@ -363,6 +400,1011 @@ class MainRefusesOffListTargetTest(MainTwoPassTest):
         for env in ({"QA_URL_ALLOWLIST": "https://app.example"}, {"TARGET_URL": "https://app.example/"}):
             fake, report, flags = self.run_main(ADMIN_READ, origins=None, env=env)
             self.assertEqual((len(fake.invocations), flags["overall"]), (2, "PASS"), env)
+
+
+class MainHarnessLockTest(MainTwoPassTest):
+    def test_the_lease_is_held_for_every_harness_call_and_released_after(self):
+        started = []
+        real_start = HoldingLock.start_heartbeat
+        HoldingLock.start_heartbeat = lambda lk: (started.append(lk.run_id), real_start(lk))
+        try:
+            fake, report, flags = self.run_main(ADMIN_READ, env={"GITHUB_RUN_ID": "99"})
+        finally:
+            HoldingLock.start_heartbeat = real_start
+        self.assertEqual(len(started), 1)  # renewed for as long as the passes stream
+        self.assertEqual(fake.events[0], ("put", "ok"))
+        self.assertEqual(json.loads(fake.objects.get(SPEC["key"], (b"{}",))[0] or b"{}") if fake.lease() else {}, {})
+        invokes = [e for e in fake.events if e[0] == "invoke"]
+        self.assertEqual(invokes, [("invoke", "lease held")] * 2)
+        self.assertEqual(fake.events[0], ("put", "ok"))       # taken before the first harness call
+        self.assertEqual(fake.events[-1], ("delete", "ok"))   # released after the last
+        self.assertIsNone(fake.lease())
+        self.assertEqual((flags["overall"], self.rc), ("PASS", 0))
+
+    def test_a_busy_harness_is_refused_before_any_harness_call(self):
+        fake = FakeHarness(ADMIN_READ)
+        HarnessLock(fake, "bucket", "ops-console:batch-1", "other-run").acquire(0)
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual(self.rc, 2)
+        self.assertEqual(fake.invocations, [])
+        self.assertEqual(fake.uploads, 0)
+        self.assertIn("the UI harness is busy", report["note"])
+        self.assertIn("ops-console:batch-1", report["note"])
+        self.assertEqual(fake.lease()["runId"], "other-run")  # someone else's lease is never deleted
+        self.assertEqual(flags["overall"], "UNKNOWN")
+
+    def test_a_lock_that_cannot_be_taken_fails_closed(self):
+        class Denied(FakeHarness):
+            def put_object(self, **kw):
+                raise S3Error("AccessDenied", 403)
+        fake, report, flags = self.run_main(ADMIN_READ, fake=Denied(ADMIN_READ))
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertIn("could not take the UI harness lock", report["note"])
+
+    def test_a_lease_lost_mid_run_withholds_the_verdict(self):
+        class Thief(FakeHarness):
+            def invoke_harness(self, **kw):
+                out = super().invoke_harness(**kw)
+                if not kw["runtimeSessionId"].endswith("-admin"):  # another run takes the lease during the viewer pass
+                    body = json.dumps({**SPEC["exampleLease"], "runId": "thief"}).encode()
+                    self.objects[SPEC["key"]] = (body, '"stolen"')
+                return out
+        import qa_agent
+        real = qa_agent.run_stage
+        def run_and_renew(args, sid, pages, lock, *rest):
+            orig_merge = qa_agent.merge_reports
+            def merge_then_renew(passes):
+                lock.renew()  # the heartbeat's next beat, made deterministic
+                return orig_merge(passes)
+            qa_agent.merge_reports = merge_then_renew
+            try:
+                return real(args, sid, pages, lock, *rest)
+            finally:
+                qa_agent.merge_reports = orig_merge
+        qa_agent.run_stage = run_and_renew
+        try:
+            fake, report, flags = self.run_main(ADMIN_READ, fake=Thief(ADMIN_READ))
+        finally:
+            qa_agent.run_stage = real
+        self.assertEqual((report["overall"], flags["overall"]), ("UNKNOWN", "UNKNOWN"))
+        self.assertIn("lease was lost", report["note"])
+        self.assertEqual(fake.lease()["runId"], "thief")  # the thief's lease is not deleted
+
+    def run_with_clocked_lock(self, fake, on_acquire=None, env=None):
+        """main() with a lock on an injected clock, so a test can let the lease run out between passes."""
+        import qa_agent
+        clock = Clock(time.time())
+        class ClockedLock(HoldingLock):
+            def __init__(self, *a, **k):
+                super().__init__(*a, clock=clock, sleep=clock.sleep, **k)
+            def acquire(self, wait):
+                super().acquire(wait)
+                if on_acquire:
+                    on_acquire(self)
+        fake.clock = clock
+        real = qa_agent.HoldingLock
+        qa_agent.HoldingLock = ClockedLock
+        try:
+            return self.run_main(ADMIN_READ, fake=fake, env=env)
+        finally:
+            qa_agent.HoldingLock = real
+
+    def test_a_lease_that_runs_out_during_the_viewer_pass_skips_the_admin_pass(self):
+        class SlowViewer(FakeHarness):
+            def invoke_harness(self, **kw):
+                out = super().invoke_harness(**kw)
+                if not kw["runtimeSessionId"].endswith("-admin"):
+                    self.clock.t += SPEC["ttlSeconds"]  # every renewal failed while the viewer streamed
+                return out
+        fake, report, flags = self.run_with_clocked_lock(SlowViewer(ADMIN_READ))
+        self.assertEqual(len(fake.invocations), 1)  # the admin pass never signed in
+        self.assertEqual(report["skipped_passes"], ["admin"])
+        self.assertEqual((report["overall"], flags["overall"]), ("UNKNOWN", "UNKNOWN"))
+        self.assertIn("skipped: admin", report["note"])
+
+    def test_a_lost_lease_leaves_the_password_valid_and_the_report_says_so(self):
+        # Review: once the lease is truly lost, rotate-after is refused (rotating would break the run that holds the
+        # lease now), so this run's password stays valid until the next rotation. The run must say that, not hide it.
+        class ThiefAndHonestBroker(FakeHarness):
+            def invoke_harness(self, **kw):
+                out = super().invoke_harness(**kw)
+                if not kw["runtimeSessionId"].endswith("-admin"):
+                    body = json.dumps({**SPEC["exampleLease"], "runId": "thief"}).encode()
+                    self.objects[SPEC["key"]] = (body, '"stolen"')
+                return out
+
+            def invoke(self, FunctionName, InvocationType, Payload):  # the broker checks the lease, as the real one does
+                req = json.loads(Payload)
+                self.events.append(("rotate", req["secret"], req["signOut"]))
+                held = self.lease()
+                reply = ({"ok": True, "versionId": "v1"} if held and held["runId"] == req["runId"]
+                         else {"ok": False, "error": "lease-not-yours"})
+                return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(reply).encode())}
+        import qa_agent
+        real = qa_agent.run_stage
+        def run_and_renew(args, sid, pages, lock, *rest):
+            orig_merge = qa_agent.merge_reports
+            def merge_then_renew(passes):
+                lock.renew()  # the heartbeat's next beat finds the takeover
+                return orig_merge(passes)
+            qa_agent.merge_reports = merge_then_renew
+            try:
+                return real(args, sid, pages, lock, *rest)
+            finally:
+                qa_agent.merge_reports = orig_merge
+        qa_agent.run_stage = run_and_renew
+        try:
+            fake, report, flags = self.run_main(ADMIN_READ, fake=ThiefAndHonestBroker(ADMIN_READ))
+        finally:
+            qa_agent.run_stage = real
+        self.assertEqual((report["overall"], flags["overall"]), ("UNKNOWN", "UNKNOWN"))
+        after = [e for e in fake.events if e[0] == "rotate" and e[2]]
+        self.assertEqual({e[1] for e in after}, {"viewer", "admin"})  # it tried both, and the broker refused both
+        self.assertIn("lease-not-yours", report["rotation_after"])
+        self.assertIn(qa_agent.UNROTATED_NOTE, report["note"])
+        self.assertEqual(qa_agent.UNROTATED_NOTE, "password still valid until the next rotation")
+        self.assertIn("lease was lost mid-run", report["note"])
+        self.assertEqual(fake.lease()["runId"], "thief")  # the other run's lease is untouched
+
+    def test_a_successful_rotate_after_adds_no_unrotated_note(self):
+        import qa_agent
+        fake, report, _ = self.run_main(ADMIN_READ)
+        self.assertNotIn("rotation_after", report)
+        self.assertNotIn(qa_agent.UNROTATED_NOTE, report.get("note") or "")
+
+    def test_a_lease_lost_before_the_first_pass_refuses_the_run(self):
+        # With the broker, rotate-before sees the loss first; with manual rotation, the pass loop does.
+        for env, why in (({}, "could not rotate the QA passwords (the harness lease was lost)"),
+                         ({"QA_ROTATION": "manual"}, "lost before the first pass")):
+            fake, report, flags = self.run_with_clocked_lock(FakeHarness(ADMIN_READ), env=env,
+                                                             on_acquire=lambda lk: setattr(lk, "lost", True))
+            self.assertEqual((self.rc, fake.invocations, fake.uploads), (2, [], 0), env)
+            self.assertIn(why, report["note"], env)
+            # a lost lease means no rotate-before either (spec: checkBeforeEachStep)
+            self.assertEqual([e for e in fake.events if e[0] == "rotate" and e[2] is False], [], env)
+
+    def test_the_lease_is_kept_to_the_hold_when_a_pass_raises(self):
+        # feature-53 hold: an invocation whose call raised may still be running on the harness, so the lease is
+        # not deleted; it lapses at the hold (start + harness timeout + skew). Before the hold this test expected
+        # a delete, which is how a lingering session met the next run (Run QA batch f85f2e78b221).
+        class Boom(FakeHarness):
+            def invoke_harness(self, **kw):
+                super().invoke_harness(**kw)
+                raise RuntimeError("stream reset")
+        import qa_agent
+        fake = Boom(ADMIN_READ)
+        argv, client, cfg = sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig
+        sys.argv = ["qa_agent.py", "--harness-arn", "arn", "--url", "https://app.example", "--allowed-origins",
+                    "https://app.example", "--out", os.devnull, "--lock-wait", "0"]
+        qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    qa_agent.main()
+                except RuntimeError:
+                    pass
+        finally:
+            sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
+        self.assertNotIn(("delete", "ok"), fake.events)
+        self.assertGreaterEqual(parse(fake.lease()["expiresAt"]), time.time() + invoke_hold.SPEC["harnessTimeoutSeconds"])
+        self.assertIn(invoke_hold.SPEC["holdField"], fake.lease())
+
+
+class MainRotationTest(MainTwoPassTest):
+    """WS1: per-run passwords. Rotate both logins after taking the lease and before the first pass; rotate again with
+    sign-out in `finally`; refuse before any harness call when the broker cannot rotate."""
+    def lease_and_rotation_events(self, fake):
+        return [e for e in fake.events if e[0] in ("rotate", "invoke") or e in (("put", "ok"), ("delete", "ok"))]
+
+    def test_both_logins_rotate_inside_the_lease_around_the_passes(self):
+        fake, report, flags = self.run_main(ADMIN_READ)
+        self.assertEqual(self.lease_and_rotation_events(fake), [
+            ("put", "ok"), ("rotate", "viewer", False), ("rotate", "admin", False),
+            ("put", "ok"), ("invoke", "lease held"), ("put", "ok"), ("invoke", "lease held"),  # the hold, then the call
+            ("rotate", "viewer", True), ("rotate", "admin", True), ("delete", "ok")])
+        self.assertEqual((report["rotation"], flags["overall"]), ("broker", "PASS"))
+
+    def test_the_default_rotation_is_the_broker(self):
+        import qa_agent
+        self.assertEqual(qa_agent.DEFAULT_ROTATION, "broker")
+        self.assertEqual(qa_agent.DEFAULT_BROKER_FUNCTION, "qa-login-reset")
+        fake, report, _ = self.run_main(ADMIN_READ)  # QA_ROTATION unset
+        self.assertTrue(any(e[0] == "rotate" for e in fake.events))
+
+    def test_no_admin_pass_rotates_only_the_viewer(self):
+        fake, _, _ = self.run_main(ADMIN_READ, extra=("--admin-secret-id", ""))
+        self.assertEqual({e[1] for e in fake.events if e[0] == "rotate"}, {"viewer"})
+
+    def test_manual_rotation_skips_the_broker_and_says_so(self):
+        fake, report, flags = self.run_main(ADMIN_READ, env={"QA_ROTATION": "manual"})
+        self.assertFalse(any(e[0] == "rotate" for e in fake.events))
+        self.assertEqual(report["rotation"], "manual")
+        self.assertIn("rotate the QA passwords by hand", report["note"])
+        self.assertEqual(len(fake.invocations), 2)
+
+    def test_an_unknown_rotation_mode_refuses(self):
+        fake, report, _ = self.run_main(ADMIN_READ, env={"QA_ROTATION": "off"})
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertIn("QA_ROTATION", report["note"])
+
+    def test_an_unreachable_broker_refuses_before_any_harness_call(self):
+        fake, report, flags = self.run_main(ADMIN_READ, fake=FakeHarness(ADMIN_READ, broker="down"))
+        self.assertEqual((self.rc, fake.invocations, fake.uploads), (2, [], 0))
+        self.assertIn("could not rotate the QA passwords", report["note"])
+        self.assertIsNone(fake.lease())  # the lease is still released
+
+    def test_a_broker_refusal_refuses_before_any_harness_call(self):
+        fake, report, _ = self.run_main(ADMIN_READ, fake=FakeHarness(ADMIN_READ, broker="refuse"))
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertIn("lease-not-yours", report["note"])
+
+    def test_rotate_after_runs_when_a_pass_raises(self):
+        class Boom(FakeHarness):
+            def invoke_harness(self, **kw):
+                super().invoke_harness(**kw)
+                raise RuntimeError("stream reset")
+        import qa_agent
+        fake = Boom(ADMIN_READ)
+        argv, client, cfg = sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig
+        saved = {k: os.environ.pop(k, None) for k in ("QA_ROTATION", "QA_LOCK_WAIT")}
+        sys.argv = ["qa_agent.py", "--harness-arn", "arn", "--url", "https://app.example", "--allowed-origins",
+                    "https://app.example", "--out", os.devnull, "--lock-wait", "0"]
+        qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    qa_agent.main()
+        finally:
+            sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
+            for k, v in saved.items():
+                if v is not None:
+                    os.environ[k] = v
+        self.assertEqual([e for e in fake.events if e[0] == "rotate"][-2:],
+                         [("rotate", "viewer", True), ("rotate", "admin", True)])
+        self.assertNotIn(("delete", "ok"), fake.events)  # the raised invocation may still run: the lease is kept
+
+    def test_rotate_after_runs_after_a_lease_loss(self):
+        class SlowViewer(FakeHarness):
+            def invoke_harness(self, **kw):
+                out = super().invoke_harness(**kw)
+                self.clock.t += SPEC["ttlSeconds"]
+                return out
+        fake, report, _ = MainHarnessLockTest.run_with_clocked_lock(self, SlowViewer(ADMIN_READ))
+        self.assertEqual(report["overall"], "UNKNOWN")
+        self.assertIn(("rotate", "viewer", True), fake.events)
+
+
+class RenewerView(FakeS3Lease):
+    """The renewer's own S3 client: the same objects as the FakeHarness, its own event log (so a test can tell the
+    renewer's writes from qa_agent.py's), and ETags that can't collide with the harness fake's."""
+    def __init__(self, fake):
+        super().__init__()
+        self.objects, self._n = fake.objects, 1000
+
+
+def start_renewer(test, fake, path):
+    """harness_lock_cli.hold() in a thread, as the workflow's detached renewer runs it; stopped at test cleanup."""
+    import harness_lock_cli as cli
+    view, stop = RenewerView(fake), {"now": False, "installed": True}
+    t = threading.Thread(target=cli.hold, args=(lambda: view, "bucket", path),
+                         kwargs={"sleep": lambda s: time.sleep(0.01), "stop": stop}, daemon=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        t.start()
+    view.halt = lambda: (stop.__setitem__("now", True), t.join(5))
+    test.addCleanup(view.halt)
+    return view
+
+
+class LeaseHeldTest(MainTwoPassTest):
+    """WS1: the workflow holds the lease from before the deploy; qa_agent.py adopts it (--lease-held <state file>)
+    and never renews or releases it itself."""
+    def held(self, fake, run_id="qa-ci-held", lost=False, renewed_ago=10, renewer=True):
+        lk = HarnessLock(fake, "bucket", "ci:5", run_id)
+        lk.acquire(0)
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        harness_lock.write_state(path, {"runId": run_id, "etag": lk.etag, "acquiredAt": fmt(lk.acquired_at),
+                                        "lastRenewedAt": fmt(time.time() - renewed_ago), "lost": lost, "pid": 0})
+        fake.events.clear()
+        if renewer:
+            self.renewer = start_renewer(self, fake, path)
+        return path
+
+    def test_an_adopted_lease_is_used_and_left_to_the_workflow(self):
+        fake = FakeHarness(ADMIN_READ)
+        path = self.held(fake)
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake,
+                                            extra=("--lease-held", path, "--session-id", "qa-ci-held"))
+        self.assertEqual(flags["overall"], "PASS")
+        self.assertFalse(any(e[0] in ("put", "delete") for e in fake.events))  # no lease writes by qa_agent
+        self.assertEqual(fake.lease()["runId"], "qa-ci-held")                   # still held for the workflow
+        self.assertTrue(any(e == ("rotate", "viewer", True) for e in fake.events))
+
+    def test_a_lease_for_another_run_is_refused(self):
+        fake = FakeHarness(ADMIN_READ)
+        path = self.held(fake, run_id="someone-else")
+        fake, report, _ = self.run_main(ADMIN_READ, fake=fake, extra=("--lease-held", path, "--session-id", "qa-ci-held"))
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertIn("not this run's", report["note"])
+
+    def test_a_lost_or_stale_held_lease_is_refused(self):
+        for kw in ({"lost": True}, {"renewed_ago": SPEC["ttlSeconds"]}):
+            fake = FakeHarness(ADMIN_READ)
+            path = self.held(fake, renewer=False, **kw)  # a renewer would freshen the stale state
+            fake, report, _ = self.run_main(ADMIN_READ, fake=fake,
+                                            extra=("--lease-held", path, "--session-id", "qa-ci-held"))
+            self.assertEqual((self.rc, fake.invocations), (2, []), kw)
+            self.assertIn("lease", report["note"])
+
+
+def fake_of(test):
+    return test.fake
+
+
+class InvokeHoldMainTest(MainTwoPassTest):
+    """feature-53 hold: before every invoke_harness the lease is extended to cover it and read back; after, how the
+    stream ended is written to the end marker the release step reads."""
+    held = LeaseHeldTest.held
+
+    def run_held(self, fake, renewer=True, extra=()):
+        path = self.held(fake, renewer=renewer)
+        self.renewer_path, self.fake = path, fake
+        marker = os.path.join(os.path.dirname(path), "ended.json")
+        self.t0 = time.time()
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake, extra=(
+            "--lease-held", path, "--session-id", "qa-ci-held", "--ended-marker", marker, *extra))
+        return fake, report, flags, path, marker
+
+    def test_every_invocation_starts_under_a_confirmed_hold(self):
+        fake, report, flags, path, marker = self.run_held(FakeHarness(ADMIN_READ))
+        self.assertEqual(flags["overall"], "PASS")
+        self.assertEqual(len(fake.invocations), 2)
+        for exp in fake.expires_at_invoke:  # set by the renewer and read back BEFORE the call
+            self.assertGreaterEqual(exp, self.t0 + invoke_hold.SPEC["harnessTimeoutSeconds"])
+        self.assertTrue(any(e == ("put", "ok") for e in self.renewer.events))
+        self.assertFalse(any(e[0] in ("put", "delete") for e in fake.events))  # qa_agent.py itself never wrote
+        self.assertEqual(invoke_hold.read_marker(marker, "qa-ci-held")[0], True)
+        self.assertEqual(json.load(open(marker))["invocations"], 2)
+        self.assertEqual(flags["harness_ended"], "true")
+
+    def test_no_confirmed_hold_means_no_invocation(self):
+        saved = invoke_hold.SPEC["ackWaitSeconds"]
+        invoke_hold.SPEC["ackWaitSeconds"] = 0.2
+        try:
+            fake, report, flags, path, marker = self.run_held(FakeHarness(ADMIN_READ), renewer=False)
+        finally:
+            invoke_hold.SPEC["ackWaitSeconds"] = saved
+        self.assertEqual((self.rc, fake.invocations, flags["overall"]), (2, [], "UNKNOWN"))
+        self.assertIn("could not be extended to cover an invocation", report["note"])
+        self.assertIsNotNone(invoke_hold.read_hold(path))  # it asked; nobody applied it
+        self.assertEqual(json.load(open(marker))["invocations"], 0)
+
+    def test_a_stream_that_did_not_end_is_recorded_and_the_lease_is_kept(self):
+        import harness_lock_cli as cli
+        for stop in (None, "tool_use", "tool_result"):
+            fake, report, flags, path, marker = self.run_held(FakeHarness(ADMIN_READ, stop=stop))
+            self.assertEqual(flags["harness_ended"], "false", stop)
+            ok, why = invoke_hold.read_marker(marker, "qa-ci-held")
+            self.assertFalse(ok, stop)
+            self.renewer.halt()
+            with contextlib.redirect_stdout(io.StringIO()):
+                done, msg = cli.close(fake, "bucket", path, marker)
+            self.assertFalse(done, stop)
+            self.assertIn("lease kept", msg)
+            self.assertEqual(fake.lease()["runId"], "qa-ci-held", stop)
+            self.assertGreaterEqual(parse(fake.lease()["expiresAt"]),
+                                    self.t0 + invoke_hold.SPEC["harnessTimeoutSeconds"], stop)
+
+    def test_a_stream_error_after_a_complete_end_is_still_not_ended(self):
+        # The connection dropped after the last event: the harness may not have finished on its side.
+        class LateReset(FakeHarness):
+            def invoke_harness(self, **kw):
+                events = super().invoke_harness(**kw)["stream"]
+                def stream():
+                    yield from events
+                    raise ConnectionResetError("reset after metadata")
+                return {"stream": stream()}
+        fake, report, flags, path, marker = self.run_held(LateReset(ADMIN_READ))
+        self.assertEqual(flags["harness_ended"], "false")
+        self.assertIn("stream error", invoke_hold.read_marker(marker, "qa-ci-held")[1])
+
+    def test_an_interrupt_mid_stream_is_not_ended_and_keeps_the_lease(self):
+        # Review finding 1: GitHub cancels a job with SIGINT, which Python raises as KeyboardInterrupt mid-stream. That
+        # skips every `except Exception`; the invocation must still count as not ended, so release keeps the lease.
+        import harness_lock_cli as cli
+        class Cancelled(FakeHarness):
+            def invoke_harness(self, **kw):
+                events = super().invoke_harness(**kw)["stream"]
+                def stream():
+                    yield from events[:2]
+                    raise KeyboardInterrupt
+                return {"stream": stream()}
+        try:
+            self.run_held(Cancelled(ADMIN_READ))
+        except KeyboardInterrupt:
+            pass
+        path = self.renewer_path
+        marker = os.path.join(os.path.dirname(path), "ended.json")
+        self.renewer.halt()
+        m = json.load(open(marker))
+        self.assertEqual((m["ended"], m["invocations"]), (False, 1), m)
+        with contextlib.redirect_stdout(io.StringIO()):
+            done, msg = cli.close(fake_of(self), "bucket", path, marker)
+        self.assertFalse(done, msg)
+        self.assertEqual(fake_of(self).lease()["runId"], "qa-ci-held")
+
+    def test_a_hold_that_fails_for_the_second_pass_withholds_the_verdict(self):
+        test = self
+        class RenewerDiesAfterViewer(FakeHarness):
+            def invoke_harness(self, **kw):
+                out = super().invoke_harness(**kw)
+                test.renewer.halt()  # nobody applies the admin pass's hold
+                return out
+        saved = invoke_hold.SPEC["ackWaitSeconds"]
+        invoke_hold.SPEC["ackWaitSeconds"] = 0.2
+        try:
+            fake, report, flags, path, marker = self.run_held(RenewerDiesAfterViewer(ADMIN_READ))
+        finally:
+            invoke_hold.SPEC["ackWaitSeconds"] = saved
+        self.assertEqual(len(fake.invocations), 1)  # the admin pass was never invoked
+        self.assertEqual((report["overall"], flags["overall"]), ("UNKNOWN", "UNKNOWN"))
+        self.assertIn("could not be extended to cover an invocation", report["note"])
+        self.assertEqual(report["skipped_passes"], ["admin"])
+
+    def test_the_release_command_reads_the_marker(self):
+        import harness_lock_cli as cli
+        fake, report, flags, path, marker = self.run_held(FakeHarness(ADMIN_READ))
+        self.renewer.halt()
+        real = sys.modules["boto3"].client
+        sys.modules["boto3"].client = lambda *a, **k: fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = cli.main(["release", "--state", path, "--bucket", "bucket", "--ended-marker", marker])
+        finally:
+            sys.modules["boto3"].client = real
+        self.assertEqual(rc, 0)
+        self.assertIsNone(fake.lease())
+        self.assertIn("every harness invocation ended normally", out.getvalue())
+
+    def test_a_normal_end_lets_the_release_step_delete_the_lease(self):
+        import harness_lock_cli as cli
+        fake, report, flags, path, marker = self.run_held(FakeHarness(ADMIN_READ))
+        self.renewer.halt()  # the release step stops the renewer first (here: the thread; there: the pid)
+        done, msg = cli.close(fake, "bucket", path, marker)
+        self.assertTrue(done, msg)
+        self.assertIsNone(fake.lease())
+
+
+class OwnLockHoldTest(MainTwoPassTest):
+    """Without --lease-held, qa_agent.py's own HoldingLock carries the hold, and it releases only after a normal end."""
+    def test_invocations_are_held_and_a_normal_end_releases(self):
+        t0 = time.time()
+        fake, report, flags = self.run_main(ADMIN_READ)
+        for exp in fake.expires_at_invoke:
+            self.assertGreaterEqual(exp, t0 + invoke_hold.SPEC["harnessTimeoutSeconds"])
+        self.assertEqual(fake.events[-1], ("delete", "ok"))
+        self.assertEqual(flags["harness_ended"], "true")
+
+    def test_an_interrupt_mid_stream_keeps_the_own_lock(self):
+        class Cancelled(FakeHarness):
+            def invoke_harness(self, **kw):
+                events = super().invoke_harness(**kw)["stream"]
+                def stream():
+                    yield from events[:2]
+                    raise KeyboardInterrupt
+                return {"stream": stream()}
+        fake = Cancelled(ADMIN_READ)
+        try:
+            self.run_main(ADMIN_READ, fake=fake)
+        except KeyboardInterrupt:
+            pass
+        self.assertNotIn(("delete", "ok"), fake.events)
+        self.assertIsNotNone(fake.lease())
+
+    def test_the_stream_kind_lines_carry_no_content(self):
+        # Commander review: the per-invocation log line is event kinds only. The fake's stream carries the typed
+        # password ("hunter2-secret") and the agent's text; neither may reach that line.
+        fake, report, flags = self.run_main(ADMIN_READ)
+        lines = [l for l in self.stdout.getvalue().splitlines() if " stream: " in l]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            kinds = line.split(" stream: ", 1)[1].split(" -> ")[0]
+            self.assertRegex(kinds, r"^(S|M|H|bs|bd|be|P:[a-z_]+|\[[A-Za-z]+\])(\*\d+)?( (S|M|H|bs|bd|be|P:[a-z_]+|\[[A-Za-z]+\])(\*\d+)?)*$")
+            self.assertNotIn("hunter2", line)
+            self.assertNotIn("explored", line)
+
+    def test_a_stream_that_did_not_end_keeps_the_lease_to_the_hold(self):
+        t0 = time.time()
+        fake, report, flags = self.run_main(ADMIN_READ, fake=FakeHarness(ADMIN_READ, stop=None))
+        self.assertNotIn(("delete", "ok"), fake.events)
+        self.assertEqual(flags["harness_ended"], "false")
+        self.assertGreaterEqual(parse(fake.lease()["expiresAt"]), t0 + invoke_hold.SPEC["harnessTimeoutSeconds"])
+
+    def test_a_busy_lease_kept_for_a_running_invocation_says_so(self):
+        fake = FakeHarness(ADMIN_READ)
+        other = HoldingLock(fake, "bucket", "ci:8", "qa-ci-8-1")
+        other.acquire(0)
+        other.extend_to(invoke_hold.hold_for(time.time()))
+        fake, report, _ = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertIn("may still be running", report["note"])
+        self.assertIn("qa-ci-8-1", report["note"])
+
+
+class HarnessLockCliTest(unittest.TestCase):
+    """WS1: harness_lock_cli.py takes the lease for the whole job; its renewer is the single holder of the latest ETag."""
+    def test_acquire_writes_the_state_and_release_deletes_with_the_latest_etag(self):
+        import tempfile
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        st = harness_lock.read_state(path)
+        self.assertEqual((st["runId"], st["lost"]), ("run-9", False))
+        self.assertEqual(st["etag"], s3.objects[SPEC["key"]][1])
+        clock.t += SPEC["renewEverySeconds"]
+        self.assertTrue(cli.hold_step(s3, "bucket", path, clock=clock))       # one renewer beat
+        st2 = harness_lock.read_state(path)
+        self.assertNotEqual(st2["etag"], st["etag"])                          # the ETag moved, and the state has it
+        self.assertEqual(st2["acquiredAt"], st["acquiredAt"])
+        self.assertTrue(cli.release(s3, "bucket", path, clock=clock))
+        self.assertIsNone(s3.lease())
+
+    def test_release_never_deletes_another_runs_lease(self):
+        import tempfile
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        clock.t += SPEC["ttlSeconds"] + SPEC["clockSkewSeconds"]
+        HarnessLock(s3, "bucket", "ci:10", "run-10", clock=clock, sleep=clock.sleep).acquire(0)
+        self.assertFalse(cli.release(s3, "bucket", path, clock=clock))
+        self.assertEqual(s3.lease()["runId"], "run-10")
+
+    def test_a_renewer_that_loses_the_lease_records_it(self):
+        import tempfile
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        clock.t += SPEC["ttlSeconds"] + SPEC["clockSkewSeconds"]
+        HarnessLock(s3, "bucket", "ci:10", "run-10", clock=clock, sleep=clock.sleep).acquire(0)
+        self.assertFalse(cli.hold_step(s3, "bucket", path, clock=clock))
+        self.assertTrue(harness_lock.read_state(path)["lost"])
+
+
+class CloseTest(unittest.TestCase):
+    """harness_lock_cli.close(): the release step deletes the lease only when no invocation may still be running."""
+    def setUp(self):
+        import harness_lock_cli as cli
+        self.cli, self.s3, self.clock = cli, FakeS3Lease(), Clock()
+        self.path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        self.marker = self.path + ".ended"
+        cli.acquire(self.s3, "bucket", "run-9", self.path, wait=0, owner="ci:9", spawn=False, clock=self.clock,
+                    sleep=self.clock.sleep)
+
+    def close(self, marker=True):
+        return self.cli.close(self.s3, "bucket", self.path, self.marker if marker else "", clock=self.clock)
+
+    def test_no_hold_was_asked_for_so_it_releases_even_without_a_marker(self):
+        self.assertTrue(self.close(marker=False)[0])
+        self.assertIsNone(self.s3.lease())
+
+    def test_a_hold_and_a_normal_end_releases(self):
+        invoke_hold.request_hold(self.path, invoke_hold.hold_for(self.clock.t))
+        invoke_hold.write_marker(self.marker, "run-9", [{"ended": True, "why": "ended"}])
+        self.assertTrue(self.close()[0])
+
+    def test_a_hold_without_a_normal_end_keeps_the_lease(self):
+        invoke_hold.request_hold(self.path, invoke_hold.hold_for(self.clock.t))
+        for ends, run in (([{"ended": False, "why": "no messageStop"}], "run-9"), ([], "run-other"), (None, None)):
+            if ends is None:
+                os.path.exists(self.marker) and os.remove(self.marker)
+            else:
+                invoke_hold.write_marker(self.marker, run, ends)
+            done, msg = self.close()
+            self.assertFalse(done, run)
+            self.assertIn("lease kept", msg)
+            self.assertEqual(self.s3.lease()["runId"], "run-9")
+        self.assertFalse(self.close(marker=False)[0])
+
+    def test_a_corrupt_hold_file_keeps_the_lease(self):
+        invoke_hold.write_marker(self.marker, "run-9", [])
+        with open(invoke_hold.hold_path(self.path), "w") as f:
+            f.write("{")
+        done, msg = self.close()
+        self.assertFalse(done)
+        self.assertIn("can't be read", msg)
+        self.assertEqual(self.s3.lease()["runId"], "run-9")
+
+    def test_a_hold_that_has_passed_releases(self):
+        until = invoke_hold.hold_for(self.clock.t)
+        invoke_hold.request_hold(self.path, until)
+        self.clock.t = until
+        self.assertTrue(self.close(marker=False)[0])
+
+
+class RenewerHoldTest(unittest.TestCase):
+    """The renewer applies a requested hold at once, and no later beat shortens it."""
+    def test_a_hold_is_applied_within_a_second_and_kept(self):
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        start, stop, seen = clock.t, {"now": False, "installed": True}, {}
+        until = invoke_hold.hold_for(start + 10)
+        def sleep(sec):
+            clock.t += sec
+            if clock.t == start + 10:
+                invoke_hold.request_hold(path, until)
+                seen["puts"] = sum(1 for e in s3.events if e == ("put", "ok"))
+            if clock.t == start + 11:
+                seen["exp"] = parse(s3.lease()["expiresAt"])
+            if clock.t >= start + 3 * SPEC["renewEverySeconds"] + 20:
+                stop["now"] = True
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.hold(lambda: s3, "bucket", path, clock=clock, sleep=sleep, stop=stop)
+        self.assertEqual(seen["exp"], until)                       # one second after the request
+        self.assertEqual(s3.lease()[invoke_hold.SPEC["holdField"]], fmt(until))
+        self.assertGreaterEqual(parse(s3.lease()["expiresAt"]), until)  # three regular beats later
+        self.assertIn("hold applied", out.getvalue())
+        self.assertEqual(sum(1 for e in s3.events if e == ("put", "ok")) - seen["puts"], 1 + 3)  # the hold beat + 3
+
+
+class RenewerHoldRetryTest(unittest.TestCase):
+    def test_a_hold_whose_write_failed_is_tried_again_next_second(self):
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        until = invoke_hold.hold_for(clock.t)
+        invoke_hold.request_hold(path, until)
+        fails = {"n": 1}
+        real_put = s3.put_object
+        def flaky_put(**kw):
+            if fails["n"]:
+                fails["n"] -= 1
+                raise S3Error("SlowDown", 503)  # transient: the beat is skipped, the lease is not lost
+            return real_put(**kw)
+        s3.put_object = flaky_put
+        start, stop = clock.t, {"now": False, "installed": True}
+        def sleep(sec):
+            clock.t += sec
+            stop["now"] = clock.t >= start + 3
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.hold(lambda: s3, "bucket", path, clock=clock, sleep=sleep, stop=stop)
+        self.assertEqual(parse(s3.lease()["expiresAt"]), until)  # applied on the retry, one second later
+
+
+class RenewerCredentialsTest(unittest.TestCase):
+    """Review must-fix 1: the renewer refreshes its own credentials through the job's OIDC token."""
+    class FakeSts:
+        def __init__(self, clock, life=3600):
+            self.clock, self.life, self.calls, self.fail = clock, life, [], None
+
+        def assume_role_with_web_identity(self, **kw):
+            self.calls.append(kw)
+            if self.fail:
+                raise self.fail
+            n = len(self.calls)
+            return {"Credentials": {"AccessKeyId": f"AK{n}", "SecretAccessKey": f"SK{n}", "SessionToken": f"ST{n}",
+                                    "Expiration": self.clock() + self.life}}
+
+    def make(self):
+        import harness_lock_cli as cli
+        clock = Clock()
+        sts, tokens = self.FakeSts(clock), []
+        def token():
+            tokens.append(f"tok{len(tokens) + 1}")
+            return tokens[-1]
+        return cli, clock, sts, tokens, cli.WebIdentityCredentials("arn:aws:iam::111122223333:role/R", "qa-lease-x", token, sts, clock=clock)
+
+    def test_the_first_call_assumes_the_role_with_a_fresh_token(self):
+        cli, clock, sts, tokens, c = self.make()
+        self.assertEqual(c.current(), {"aws_access_key_id": "AK1", "aws_secret_access_key": "SK1", "aws_session_token": "ST1"})
+        self.assertEqual(sts.calls, [{"RoleArn": "arn:aws:iam::111122223333:role/R", "RoleSessionName": "qa-lease-x",
+                                      "WebIdentityToken": "tok1", "DurationSeconds": cli.SESSION_SECONDS}])
+
+    def test_it_refreshes_only_inside_the_margin_and_each_time_with_a_new_token(self):
+        cli, clock, sts, tokens, c = self.make()
+        c.current()
+        clock.t += cli.SESSION_SECONDS - cli.REFRESH_MARGIN_SECONDS - 1
+        self.assertEqual(c.current()["aws_access_key_id"], "AK1")
+        self.assertEqual(len(sts.calls), 1)
+        clock.t += 1
+        self.assertEqual(c.current()["aws_access_key_id"], "AK2")
+        self.assertEqual([k["WebIdentityToken"] for k in sts.calls], ["tok1", "tok2"])
+        # across a 150-minute job, the credentials never lapse
+        for _ in range(150 * 60 // SPEC["renewEverySeconds"]):
+            clock.t += SPEC["renewEverySeconds"]
+            c.current()
+            self.assertLess(clock.t, c.expires_at)
+
+    def test_a_failed_refresh_keeps_the_old_credentials_until_they_expire(self):
+        cli, clock, sts, tokens, c = self.make()
+        c.current()
+        sts.fail = S3Error("InvalidIdentityToken", 400)
+        clock.t += cli.SESSION_SECONDS - 60
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(c.current()["aws_access_key_id"], "AK1")
+        clock.t += 60
+        with self.assertRaises(RuntimeError) as e:
+            c.current()
+        self.assertNotIn("tok", str(e.exception) + out.getvalue())  # no token text in what it prints or raises
+
+    def test_a_first_refresh_that_fails_raises(self):
+        cli, clock, sts, tokens, c = self.make()
+        sts.fail = RuntimeError("boom tok1")
+        with self.assertRaises(RuntimeError) as e:
+            c.current()
+        self.assertNotIn("tok1", str(e.exception))
+
+    def test_session_name_is_valid_for_sts(self):
+        import harness_lock_cli as cli
+        self.assertEqual(cli.session_name("qa-ci-123-1"), "qa-lease-qa-ci-123-1")
+        n = cli.session_name("a b/c" * 30)
+        self.assertLessEqual(len(n), 64)
+        self.assertRegex(n, r"^[\w+=,.@-]+$")
+
+    def test_s3_factory_uses_web_identity_only_when_the_job_provides_it(self):
+        import harness_lock_cli as cli
+        made = []
+        def make_client(name, **kw):
+            made.append((name, kw))
+            return (name, kw.get("aws_access_key_id"))
+        full = {"QA_RENEWER_ROLE_ARN": "arn:aws:iam::111122223333:role/R", "ACTIONS_ID_TOKEN_REQUEST_URL": "https://t/?x=1",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "b"}
+        clock = Clock()
+        f, how = cli.s3_factory("us-east-1", "run-1", env=full, make_client=make_client, sts=self.FakeSts(clock),
+                                fetch_token=lambda: "t")
+        self.assertEqual(how, "web identity")
+        self.assertEqual(f(), ("s3", "AK1"))
+        for missing in full:
+            env = {k: v for k, v in full.items() if k != missing}
+            f, how = cli.s3_factory("us-east-1", "run-1", env=env, make_client=make_client, fetch_token=lambda: "t")
+            self.assertEqual(how, "inherited credentials", missing)
+            self.assertIs(f(), f())  # one client, reused
+            self.assertEqual(f(), ("s3", None))
+
+    def test_the_oidc_token_request(self):
+        import harness_lock_cli as cli
+        seen = {}
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+        def fake_urlopen(req, timeout):
+            seen["url"], seen["auth"], seen["timeout"] = req.full_url, req.get_header("Authorization"), timeout
+            return Resp(b'{"value": "the-jwt"}')
+        real = cli.urllib.request.urlopen
+        cli.urllib.request.urlopen = fake_urlopen
+        env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://t.example/token?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "bear"}
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            self.assertEqual(cli.github_oidc_token(), "the-jwt")
+        finally:
+            cli.urllib.request.urlopen = real
+            for k, v in saved.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertEqual(seen, {"url": "https://t.example/token?api-version=2.0&audience=sts.amazonaws.com",
+                                "auth": "bearer bear", "timeout": 30})
+
+
+class RenewerMainTest(unittest.TestCase):
+    def test_the_hold_command_builds_its_client_through_s3_factory_for_the_states_run(self):
+        import tempfile
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-7", path, wait=0, owner="ci:7", spawn=False, clock=clock, sleep=clock.sleep)
+        seen, sentinel = {}, object()
+        real_factory, real_hold = cli.s3_factory, cli.hold
+        cli.s3_factory = lambda region, run_id: (seen.update(region=region, run_id=run_id), (sentinel, "web identity"))[1]
+        cli.hold = lambda factory, bucket, state: (seen.update(factory=factory, bucket=bucket, state=state), 0)[1]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = cli.main(["hold", "--state", path, "--bucket", "b1", "--region", "eu-west-1"])
+        finally:
+            cli.s3_factory, cli.hold = real_factory, real_hold
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, {"region": "eu-west-1", "run_id": "run-7", "factory": sentinel, "bucket": "b1", "state": path})
+        self.assertIn("renewer started (web identity)", out.getvalue())
+
+
+class RenewerLoopTest(unittest.TestCase):
+    """hold(): one beat per renewEverySeconds; a beat with no client is skipped, not fatal."""
+    def run_hold(self, factory, seconds, path, s3=None):
+        import harness_lock_cli as cli
+        clock, stop = Clock(), {"now": False, "installed": True}
+        def sleep(s):
+            clock.t += s
+            if clock.t >= start + seconds:
+                stop["now"] = True
+        start = clock.t
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.hold(factory, "bucket", path, clock=clock, sleep=sleep, stop=stop)
+        return rc, out.getvalue(), clock
+
+    def setup_lease(self):
+        import tempfile
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        return s3, path
+
+    def test_it_renews_every_period_and_stops_on_request(self):
+        s3, path = self.setup_lease()
+        calls = []
+        rc, out, _ = self.run_hold(lambda: (calls.append(1), s3)[1], 3 * SPEC["renewEverySeconds"] + 5, path)
+        self.assertEqual((rc, len(calls)), (0, 4))  # at 0, P, 2P, 3P
+        self.assertEqual(harness_lock.read_state(path)["etag"], s3.objects[SPEC["key"]][1])
+
+    def test_a_factory_failure_skips_the_beat_and_leaves_the_state(self):
+        s3, path = self.setup_lease()
+        before = harness_lock.read_state(path)
+        def broken():
+            raise RuntimeError("renewer credentials: refresh failed (ClientError)")
+        rc, out, _ = self.run_hold(broken, SPEC["renewEverySeconds"] + 5, path)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.count("beat skipped"), 2)
+        self.assertEqual(harness_lock.read_state(path), before)
+
+    def test_it_returns_1_once_the_lease_is_lost(self):
+        s3, path = self.setup_lease()
+        s3.objects.clear()  # someone else's takeover removed ours
+        rc, out, _ = self.run_hold(lambda: s3, 10 * SPEC["renewEverySeconds"], path)
+        self.assertEqual(rc, 1)
+        self.assertIn("lease lost", out)
+
+
+def workflow_steps(path, job):
+    """(name, if, run) for every step of `job`, in order. A line parser for this repo's workflow layout (stdlib only,
+    like the rest of this suite); it fails loudly if the layout changes under it."""
+    lines = open(path, encoding="utf-8").read().split("\n")
+    start = lines.index(f"  {job}:")
+    steps, cur, in_run = [], None, False
+    for line in lines[start + 1:]:
+        if line.startswith("  ") and not line.startswith("    ") and line.strip():
+            break  # the next job
+        if line.startswith("      - "):
+            if cur:
+                steps.append(cur)
+            cur, in_run = {"name": "", "if": "", "run": "", "uses": "", "with": ""}, False
+            body = line[8:]
+            if body.startswith("name: "):
+                cur["name"] = body[6:].strip()
+            elif body.startswith("uses: "):
+                cur["uses"] = body[6:].strip()
+            continue
+        if cur is None:
+            continue
+        if line.startswith("        name: "):
+            cur["name"] = line[14:].strip()
+        elif line.startswith("        if: "):
+            cur["if"] = line[12:].strip()
+        elif line.startswith("        uses: "):
+            cur["uses"] = line[14:].strip()
+        elif line.startswith("          ") and not in_run and cur["uses"]:
+            cur["with"] += line.strip() + "\n"
+        elif line.startswith("        run: "):
+            cur["run"], in_run = line[13:], True
+        elif in_run and line.startswith("          "):
+            cur["run"] += "\n" + line.strip()
+        elif line.startswith("        ") and not line.startswith("          "):
+            in_run = False
+    if cur:
+        steps.append(cur)
+    if not steps:
+        raise AssertionError(f"no steps parsed for job {job}")
+    return steps
+
+
+class WorkflowLeaseTest(unittest.TestCase):
+    """WS1: in ui-qa-agent.yml, the lease spans the deploy through rotate-after, and both closing steps always run."""
+    WF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows", "ui-qa-agent.yml")
+
+    def steps(self):
+        st = workflow_steps(self.WF, "qa")
+        return st, [s["name"] for s in st]
+
+    def test_the_lease_is_taken_before_the_deploy(self):
+        st, names = self.steps()
+        self.assertIn("Take the UI harness lease", names)
+        self.assertLess(names.index("Take the UI harness lease"), names.index("Deploy frontend for this branch"))
+        take = st[names.index("Take the UI harness lease")]
+        self.assertIn("harness_lock_cli.py acquire", take["run"])
+
+    def test_the_qa_step_adopts_the_lease(self):
+        st, names = self.steps()
+        qa = st[names.index("Run UI QA Agent")]
+        self.assertIn("--lease-held", qa["run"])
+        self.assertIn("--session-id", qa["run"])
+
+    def test_rotate_and_release_always_run_after_qa_and_bug_fix(self):
+        st, names = self.steps()
+        for n in ("Rotate QA passwords", "Release the UI harness lease"):
+            self.assertIn(n, names)
+            self.assertIn("always()", st[names.index(n)]["if"], n)
+            self.assertGreater(names.index(n), names.index("Run Bug-Fix Agent and push fix"), n)
+        self.assertLess(names.index("Rotate QA passwords"), names.index("Release the UI harness lease"))
+        self.assertIn("harness_lock_cli.py rotate", st[names.index("Rotate QA passwords")]["run"])
+        self.assertIn("harness_lock_cli.py release", st[names.index("Release the UI harness lease")]["run"])
+
+    def test_no_step_between_take_and_release_runs_unless_the_lease_was_taken(self):
+        # The deploy must not run when taking the lease failed: no `always()` / `continue-on-error` on the take step,
+        # and the deploy keeps the default (success) condition.
+        st, names = self.steps()
+        take, deploy = names.index("Take the UI harness lease"), names.index("Deploy frontend for this branch")
+        self.assertNotIn("always()", st[take]["if"])
+        self.assertNotIn("always()", st[deploy]["if"])
+        text = open(self.WF, encoding="utf-8").read()
+        block = text[text.index("name: Take the UI harness lease"):text.index("name: Deploy frontend for this branch")]
+        self.assertNotIn("continue-on-error", block)
+
+    def test_a_new_push_never_cancels_a_running_qa_job(self):
+        # feature-53 hold: a cancelled job can't run its release step's checks in time, and a harness invocation
+        # outlives the runner. A queued run waits for the lease instead (harness_lock_cli.py acquire --wait).
+        text = open(self.WF, encoding="utf-8").read()
+        conc = text[text.index("\nconcurrency:"):text.index("\n\n", text.index("\nconcurrency:") + 1)]
+        self.assertRegex(conc, r"\n  cancel-in-progress: false\b")
+        self.assertNotIn("cancel-in-progress: true", text)
+
+    def test_the_qa_step_and_the_release_step_share_the_end_marker(self):
+        st, names = self.steps()
+        self.assertEqual(self.job_env("QA_ENDED_MARKER"), "harness-ended.json")
+        self.assertIn('--ended-marker "$QA_ENDED_MARKER"', st[names.index("Run UI QA Agent")]["run"])
+        self.assertIn('--ended-marker "$QA_ENDED_MARKER"', st[names.index("Release the UI harness lease")]["run"])
+
+    def test_ci_runs_the_broker_tests(self):
+        ci = open(os.path.join(os.path.dirname(self.WF), "ci.yml"), encoding="utf-8").read()
+        self.assertIn("test_broker", ci)
+        self.assertIn("test_harness_lock", ci)
+        self.assertIn("test_invoke_hold", ci)
+
+    def job_env(self, name):
+        text = open(self.WF, encoding="utf-8").read()
+        job = text[text.index("\n  qa:\n"):]
+        m = re.search(rf"^      {name}: (.+)$", job[:job.index("\n    steps:")], re.M)
+        return m.group(1).strip() if m else None
+
+    def test_fresh_credentials_come_right_before_rotate_and_release(self):
+        # Review must-fix 1: the job's first credentials last one hour and the job may run 150 minutes.
+        st, names = self.steps()
+        rot = names.index("Rotate QA passwords")
+        refresh = st[rot - 1]
+        self.assertTrue(refresh["uses"].startswith("aws-actions/configure-aws-credentials@"), refresh)
+        self.assertIn("always()", refresh["if"])
+        self.assertEqual(refresh["uses"], st[0]["uses"] if st[0]["uses"].startswith("aws-actions/configure") else
+                         next(s["uses"] for s in st if s["uses"].startswith("aws-actions/configure")))  # same pinned SHA
+        role = re.search(r"role-to-assume: (.+)$", refresh["with"], re.M).group(1).strip()
+        self.assertEqual(role, self.job_env("QA_RENEWER_ROLE_ARN"))
+        self.assertEqual(names.index("Release the UI harness lease"), rot + 1)  # nothing slow between them
+
+    def test_the_renewer_gets_its_own_credentials_from_the_jobs_role(self):
+        text = open(self.WF, encoding="utf-8").read()
+        job = text[text.index("\n  qa:\n"):text.index("\n    steps:", text.index("\n  qa:\n"))]
+        self.assertRegex(job, r"\n      id-token: write")
+        role = self.job_env("QA_RENEWER_ROLE_ARN")
+        self.assertIsNotNone(role)
+        roles = {r.strip() for r in re.findall(r"role-to-assume: (.+)$", text, re.M)}
+        self.assertEqual(roles, {role})  # the renewer assumes the same role as every other step
+
+    def test_the_broker_name_and_logins_agree_with_the_cdk_stack(self):
+        import harness_lock_cli as cli
+        import qa_agent
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        stack = open(os.path.join(root, "infra", "lib", "stacks", "qa-broker-stack.ts"), encoding="utf-8").read()
+        in_stack = re.search(r"export const QA_BROKER_FUNCTION = '([^']+)'", stack).group(1)
+        in_wf = re.search(r"QA_BROKER_FUNCTION \|\| '([^']+)'", self.job_env("QA_BROKER_FUNCTION")).group(1)
+        self.assertEqual({in_stack, in_wf, qa_agent.DEFAULT_BROKER_FUNCTION}, {"qa-login-reset"})
+        self.assertIn(f'"{in_stack}"', open(cli.__file__, encoding="utf-8").read())
+        for cfg in ("ci.json", "example.env.json"):
+            logins = json.load(open(os.path.join(root, "infra", "lib", "config", cfg), encoding="utf-8"))["qaBroker"]["logins"]
+            self.assertEqual(set(logins), {"viewer", "admin"}, cfg)  # what the workflow and qa_agent.py ask to rotate
 
 
 DIFF_ONE = "--- a/frontend/src/pages/X.tsx\n+++ b/frontend/src/pages/X.tsx\n@@ -1 +1 @@\n-a\n+b\n"

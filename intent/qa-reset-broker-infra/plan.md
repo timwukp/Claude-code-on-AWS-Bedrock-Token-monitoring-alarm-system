@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-28, in the session that built it)
 - **Accepted-for:** 881ddb15983f5adbcbe535006ebf9e614deb97b0
-- **Status:** accepted
+- **Status:** shipped
 
 ## Files changed
 1. Lease module: `ci-agent/harness_lock_spec.json`, `ci-agent/harness_lock.py`, `ci-agent/test_harness_lock.py`

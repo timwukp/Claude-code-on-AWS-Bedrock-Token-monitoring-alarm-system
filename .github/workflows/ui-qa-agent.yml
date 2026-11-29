@@ -24,13 +24,14 @@ on:
         required: false
         default: ''
 
-# One qa run per PR at a time, latest commit wins. Two pushes 29 s apart on #64 ran concurrently
-# against the same site and harness: one run was terminated mid-exploration, the other's invoke
-# returned an empty stream. Cancelling the superseded run is also what the check's colour assumes —
-# it reports the newest commit, so only the newest commit's run should exist.
+# One qa run per PR at a time. Two pushes 29 s apart on #64 ran concurrently against the same site and
+# harness: one run was terminated mid-exploration, the other's invoke returned an empty stream.
+# A newer push no longer CANCELS the running one (feature-53 hold): a harness invocation outlives a cancelled
+# runner, and a cancelled job may not get to check that it ended before its lease is released. The newer run
+# queues here instead (GitHub keeps only the newest pending one) and runs when this one finishes.
 concurrency:
   group: ui-qa-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 # Trust boundary (feature-47, security audit #1): everything that runs with AWS credentials or a write
 # token below is checked out from the PR's BASE branch. The PR's own code is only ever (a) built in a
@@ -149,11 +150,26 @@ jobs:
       # match the harness execution role's `token-monitor-demo/login-creds-*` read grant.
       # QA_ADMIN_SECRET: '' skips the admin pass.
       QA_VIEWER_SECRET: token-monitor-demo/login-creds-viewer
-      QA_ADMIN_SECRET: token-monitor-demo/login-creds
+      # The CI's own QA admin (feature-53): every run rotates its password, so it isn't the shared demo admin login people use.
+      QA_ADMIN_SECRET: token-monitor-demo/login-creds-qa-admin
       # Where the agent may sign in (ci-agent/qa_agent.py `target_problem`): comma-separated origins.
       # Empty = the origin of TARGET_URL only. A manual run whose url is elsewhere is refused before any
       # harness call, so a typo or a production URL never receives the QA logins.
       QA_URL_ALLOWLIST: ${{ vars.QA_URL_ALLOWLIST }}
+      # One signed-in run at a time, and passwords that die with the run (feature-53). The lease (an S3 object,
+      # ci-agent/harness_lock_spec.json) is taken before the deploy and held through rotate-after by a renewer the
+      # take step starts; QA_SESSION_ID is its runId, which the reset broker checks. QA_ROTATION=manual (a repo
+      # variable) is the kill switch for a broker outage: the broker is skipped and the owner rotates by hand.
+      QA_SESSION_ID: qa-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      QA_LEASE_STATE: harness-lease.json
+      # Whether every harness invocation's stream ended normally (ci-agent/invoke_hold_spec.json). The release
+      # step deletes the lease only then; otherwise the lease lapses at its hold, after the harness timeout.
+      QA_ENDED_MARKER: harness-ended.json
+      QA_ROTATION: ${{ vars.QA_ROTATION || 'broker' }}
+      QA_BROKER_FUNCTION: ${{ vars.QA_BROKER_FUNCTION || 'qa-login-reset' }}
+      # The lease renewer outlives this job's first credentials (one hour; the job may run 150 min), so it gets its own
+      # from this role through the job's OIDC token (harness_lock_cli.py: WebIdentityCredentials).
+      QA_RENEWER_ROLE_ARN: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsUITestRole
     steps:
       # Trusted tooling: ci-agent/, .github/scripts/, .sdlc/ from the BASE branch.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -181,6 +197,12 @@ jobs:
         with:
           name: frontend-dist-${{ github.run_id }}
           path: pr-dist
+
+      # ── Take the UI harness lease BEFORE the deploy (feature-53) ─────────────
+      # Otherwise another PR's deploy can overwrite the shared site during this PR's QA. No always() and no
+      # continue-on-error here: if the lease is not ours, nothing below deploys or signs in.
+      - name: Take the UI harness lease
+        run: python ci-agent/harness_lock_cli.py acquire --run-id "$QA_SESSION_ID" --state "$QA_LEASE_STATE"
 
       # ── Deploy this branch's frontend to the dev site (closes the fix→re-test loop) ──
       # The Bug-Fix Agent patches SOURCE; the QA agent tests the LIVE site. Without this
@@ -228,6 +250,9 @@ jobs:
             --secret-id "$QA_VIEWER_SECRET" \
             --run-prefix "pr-${PR_NUMBER:-manual}" \
             --prior-report prior-report.json \
+            --session-id "$QA_SESSION_ID" \
+            --lease-held "$QA_LEASE_STATE" \
+            --ended-marker "$QA_ENDED_MARKER" \
             --out qa-report.json | tee qa-output.txt
 
       # ── Guard: how many auto-fix rounds have already run on this branch? ─────
@@ -332,6 +357,26 @@ jobs:
             echo "pushed=false" >> "$GITHUB_OUTPUT"
             echo "Bug-Fix Agent produced no applicable source patch."
           fi
+
+      # ── Rotate-after and release, ALWAYS (feature-53) ───────────────────────
+      # qa_agent.py already rotates after its passes in `finally`; this step covers a run that failed or was cancelled
+      # before or during them. Then the lease goes, deleted only if it is still ours.
+      # The job's first credentials last one hour and a long run outlives them, so take fresh ones first: an expired
+      # rotate-after would leave this run's passwords valid.
+      - name: Refresh AWS credentials for rotate and release
+        if: always()
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsUITestRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Rotate QA passwords
+        if: always()
+        run: python ci-agent/harness_lock_cli.py rotate --state "$QA_LEASE_STATE" --secrets "viewer${QA_ADMIN_SECRET:+,admin}" --sign-out
+
+      - name: Release the UI harness lease
+        if: always()
+        run: python ci-agent/harness_lock_cli.py release --state "$QA_LEASE_STATE" --ended-marker "$QA_ENDED_MARKER"
 
       # ── Keep the diagnostics, redacted ───────────────────────────────────────
       # The report and the agents' stdout are what a reviewer needs when the check is red, and

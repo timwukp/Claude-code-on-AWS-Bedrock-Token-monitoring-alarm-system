@@ -1,0 +1,16 @@
+{
+  "spec": "harness-invoke-hold",
+  "version": 1,
+  "purpose": "The UI harness lease is never released while a harness invocation may still be running (feature-53 part 2, review 2026-11-28). Before each invoke_harness, the lease is extended to cover that invocation's whole possible life, and confirmed. Afterwards it is released only if every invocation ended normally; otherwise it is left to lapse at that expiry.",
+  "harnessTimeoutSeconds": 3600,
+  "harnessTimeoutSource": "Harness agentcore/scripts/tighten_harness_config.py DESIRED['UITestAgentHarness']['timeoutSeconds'] (3600 on 2026-11-29). This value must stay >= it; the Harness offline checks pin the other side.",
+  "skewSeconds": 60,
+  "ackWaitSeconds": 20,
+  "ackPollSeconds": 1,
+  "holdField": "holdUntil",
+  "terminalStopReasons": ["end_turn", "max_tokens", "stop_sequence", "hook_stopped"],
+  "endRule": "An invocation ended normally when its stream's last messageStop has a stopReason in terminalStopReasons, a metadata event follows that messageStop, no messageStart or content block event follows it (an after_invocation hookEvent may), and the stream closed without an exception. tool_use and tool_result stops are mid-run. Anything else, including an unknown stopReason, means not ended.",
+  "why": "Release asks 'has the harness invocation finished?', not 'did it succeed'. A FAIL report or a truncated answer (max_tokens) still releases, as long as the stream reached a terminal messageStop and closed.",
+  "marker": "qa_agent.py writes {runId, ended, invocations, reasons} to --ended-marker in a finally block. A missing, unreadable or other-run marker means not ended: a cancelled job's process is killed before it can write.",
+  "evidence": "Shape from a real 166-event harness stream of a different project (2026-08, pre-hooks): messageStop(tool_use) -> metadata, messageStop(tool_result) -> messageStart, final messageStop(end_turn) -> metadata. Today's live event-kind log is the authority."
+}
