@@ -160,7 +160,9 @@ jobs:
       # ci-agent/harness_lock_spec.json) is taken before the deploy and held through rotate-after by a renewer the
       # take step starts; QA_SESSION_ID is its runId, which the reset broker checks. QA_ROTATION=manual (a repo
       # variable) is the kill switch for a broker outage: the broker is skipped and the owner rotates by hand.
-      QA_SESSION_ID: qa-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      # InvokeHarness's runtimeSessionId must be 33-100 characters of [a-zA-Z0-9-_] (ci-agent/fixtures/invoke_harness_shape.json);
+      # qa-ci-<run>-<attempt> was 19 and botocore refused it (live window, run 46251365307). This is 48 with an 11-digit run id, 38 at the least.
+      QA_SESSION_ID: qa-ci-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}-ui-harness-lease
       QA_LEASE_STATE: harness-lease.json
       # Whether every harness invocation's stream ended normally (ci-agent/invoke_hold_spec.json). The release
       # step deletes the lease only then; otherwise the lease lapses at its hold, after the harness timeout.
@@ -516,6 +518,19 @@ jobs:
             unreported) echo "::warning::At least one QA pass did not report which persona it saw.";;
           esac
           exit "$fail"
+
+      - name: Fail check if the harness call failed
+        if: always()
+        env:
+          HARNESS_CALL: ${{ steps.qa.outputs.harness_call }}
+        run: |
+          # "Run UI QA Agent" runs under continue-on-error (the fix loop and the closing steps must run), so its own
+          # failure shows green; qa_agent.py's harness_call output (exit 3 not started / 4 failed / 5 stage error) is read back here.
+          case "$HARNESS_CALL" in
+            not-started) echo "::error::The harness was never invoked: botocore refused the call before sending it. See the Run UI QA Agent log."; exit 1;;
+            failed) echo "::error::A harness call failed and may have started, so the lease is kept until its hold. See the Run UI QA Agent log."; exit 1;;
+            error) echo "::error::The QA stage failed with no harness call in doubt (its traceback is in the Run UI QA Agent log)."; exit 1;;
+          esac
 
       - name: Fail check if the loop stalled (zero progress twice)
         if: steps.qa.outputs.blocking == 'true' && fromJSON(steps.stall.outputs.stalls) >= 2

@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-28; re-accepted 2026-11-29 with the hold: "接受並核准", in the session that built it)
 - **Accepted-for:** 0eca8fc36e3fc7f45bc991c0deb7e3f8201d7ccc
-- **Status:** accepted
+- **Status:** shipped
 
 ## Files changed
 1. `ci-agent/harness_lock_cli.py`, and `scripts/verify-qa-broker.sh` (its header now names its one invoke, and it checks

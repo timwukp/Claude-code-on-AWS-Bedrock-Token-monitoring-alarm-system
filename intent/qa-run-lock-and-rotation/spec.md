@@ -3,7 +3,7 @@
 - **Intent:** ./intent.md
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-28; re-accepted 2026-11-29 with the hold: "接受並核准", in the session that built it)
-- **Status:** signed-off
+- **Status:** shipped
 
 ## Behaviour
 1. The lease module (`ci-agent/harness_lock.py`) and the broker (`ci-agent/qa_reset_broker.py`) are part 1's, used

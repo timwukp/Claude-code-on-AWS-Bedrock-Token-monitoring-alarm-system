@@ -230,6 +230,10 @@ class MergeReportsTest(unittest.TestCase):
         self.assertEqual(m["overall"], "PASS")
 
 
+HARNESS_ARN = "arn:aws:bedrock-agentcore:us-east-1:000000000000:harness/UITestAgentHarness-abcdefghij"  # synthetic
+HELD_ID = "qa-ci-run-12345678901-attempt-1-ui-harness"  # the workflow's QA_SESSION_ID shape
+
+
 def tool_events(*calls):
     """Harness stream events for these tool calls, the way invoke_harness delivers them."""
     for i, c in enumerate(calls, start=1):
@@ -266,6 +270,17 @@ class FakeHarness(FakeS3Lease):
         return {"StatusCode": 200, "Payload": io.BytesIO(json.dumps(reply).encode())}
 
     def invoke_harness(self, **kw):
+        # Validate like the real client and service (fixtures/invoke_harness_shape.json): what botocore refuses never
+        # reaches the service, so it is neither recorded nor answered; what the service refuses is.
+        import harness_shape
+        import qa_agent
+        found = harness_shape.problems(kw)
+        client = [m for side, m in found if side == "client"]
+        if client:
+            raise qa_agent.ParamValidationError(report="; ".join(client))
+        if found:
+            self.events.append(("invoke", "rejected by the service"))
+            raise S3Error("ValidationException", 400)
         self.events.append(("invoke", "lease held" if self.lease() else "NO LEASE"))
         self.invocations.append(kw)
         self.expires_at_invoke.append(parse(self.lease()["expiresAt"]) if self.lease() else None)
@@ -299,15 +314,15 @@ class MainTwoPassTest(unittest.TestCase):
                      **(env or {})}
         saved = {k: os.environ.get(k) for k in flags_env}
         url_args = [] if any(a == "--url" for a in extra) else ["--url", "https://app.example"]
-        sys.argv = ["qa_agent.py", "--harness-arn", "arn", *url_args, "--out", out,
+        sys.argv = ["qa_agent.py", "--harness-arn", HARNESS_ARN, *url_args, "--out", out,
                     "--prior-report", prior, "--run-prefix", "pr-7",
                     *([] if origins is None else ["--allowed-origins", origins]), *extra]
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
         for k, v in flags_env.items():
             os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-        self.stdout = io.StringIO()
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.redirect_stdout(self.stdout), contextlib.redirect_stderr(self.stderr):
                 self.rc = qa_agent.main()
         finally:
             sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
@@ -574,7 +589,7 @@ class MainHarnessLockTest(MainTwoPassTest):
         import qa_agent
         fake = Boom(ADMIN_READ)
         argv, client, cfg = sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig
-        sys.argv = ["qa_agent.py", "--harness-arn", "arn", "--url", "https://app.example", "--allowed-origins",
+        sys.argv = ["qa_agent.py", "--harness-arn", HARNESS_ARN, "--url", "https://app.example", "--allowed-origins",
                     "https://app.example", "--out", os.devnull, "--lock-wait", "0"]
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
         try:
@@ -647,13 +662,13 @@ class MainRotationTest(MainTwoPassTest):
         fake = Boom(ADMIN_READ)
         argv, client, cfg = sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig
         saved = {k: os.environ.pop(k, None) for k in ("QA_ROTATION", "QA_LOCK_WAIT")}
-        sys.argv = ["qa_agent.py", "--harness-arn", "arn", "--url", "https://app.example", "--allowed-origins",
+        sys.argv = ["qa_agent.py", "--harness-arn", HARNESS_ARN, "--url", "https://app.example", "--allowed-origins",
                     "https://app.example", "--out", os.devnull, "--lock-wait", "0"]
         qa_agent.boto3.client, qa_agent.BotoConfig = (lambda *a, **k: fake), (lambda **k: None)
         try:
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(RuntimeError):
-                    qa_agent.main()
+                rc = qa_agent.main()  # qa-session-id-fix: a failed harness call is reported (exit 4), not raised
+            self.assertEqual(rc, qa_agent.EXIT_INVOKE_FAILED)
         finally:
             sys.argv, qa_agent.boto3.client, qa_agent.BotoConfig = argv, client, cfg
             for k, v in saved.items():
@@ -698,7 +713,7 @@ def start_renewer(test, fake, path):
 class LeaseHeldTest(MainTwoPassTest):
     """WS1: the workflow holds the lease from before the deploy; qa_agent.py adopts it (--lease-held <state file>)
     and never renews or releases it itself."""
-    def held(self, fake, run_id="qa-ci-held", lost=False, renewed_ago=10, renewer=True):
+    def held(self, fake, run_id=HELD_ID, lost=False, renewed_ago=10, renewer=True):
         lk = HarnessLock(fake, "bucket", "ci:5", run_id)
         lk.acquire(0)
         path = os.path.join(tempfile.mkdtemp(), "lease.json")
@@ -713,16 +728,16 @@ class LeaseHeldTest(MainTwoPassTest):
         fake = FakeHarness(ADMIN_READ)
         path = self.held(fake)
         fake, report, flags = self.run_main(ADMIN_READ, fake=fake,
-                                            extra=("--lease-held", path, "--session-id", "qa-ci-held"))
+                                            extra=("--lease-held", path, "--session-id", HELD_ID))
         self.assertEqual(flags["overall"], "PASS")
         self.assertFalse(any(e[0] in ("put", "delete") for e in fake.events))  # no lease writes by qa_agent
-        self.assertEqual(fake.lease()["runId"], "qa-ci-held")                   # still held for the workflow
+        self.assertEqual(fake.lease()["runId"], HELD_ID)                   # still held for the workflow
         self.assertTrue(any(e == ("rotate", "viewer", True) for e in fake.events))
 
     def test_a_lease_for_another_run_is_refused(self):
         fake = FakeHarness(ADMIN_READ)
         path = self.held(fake, run_id="someone-else")
-        fake, report, _ = self.run_main(ADMIN_READ, fake=fake, extra=("--lease-held", path, "--session-id", "qa-ci-held"))
+        fake, report, _ = self.run_main(ADMIN_READ, fake=fake, extra=("--lease-held", path, "--session-id", HELD_ID))
         self.assertEqual((self.rc, fake.invocations), (2, []))
         self.assertIn("not this run's", report["note"])
 
@@ -731,7 +746,7 @@ class LeaseHeldTest(MainTwoPassTest):
             fake = FakeHarness(ADMIN_READ)
             path = self.held(fake, renewer=False, **kw)  # a renewer would freshen the stale state
             fake, report, _ = self.run_main(ADMIN_READ, fake=fake,
-                                            extra=("--lease-held", path, "--session-id", "qa-ci-held"))
+                                            extra=("--lease-held", path, "--session-id", HELD_ID))
             self.assertEqual((self.rc, fake.invocations), (2, []), kw)
             self.assertIn("lease", report["note"])
 
@@ -751,7 +766,7 @@ class InvokeHoldMainTest(MainTwoPassTest):
         marker = os.path.join(os.path.dirname(path), "ended.json")
         self.t0 = time.time()
         fake, report, flags = self.run_main(ADMIN_READ, fake=fake, extra=(
-            "--lease-held", path, "--session-id", "qa-ci-held", "--ended-marker", marker, *extra))
+            "--lease-held", path, "--session-id", HELD_ID, "--ended-marker", marker, *extra))
         return fake, report, flags, path, marker
 
     def test_every_invocation_starts_under_a_confirmed_hold(self):
@@ -762,7 +777,7 @@ class InvokeHoldMainTest(MainTwoPassTest):
             self.assertGreaterEqual(exp, self.t0 + invoke_hold.SPEC["harnessTimeoutSeconds"])
         self.assertTrue(any(e == ("put", "ok") for e in self.renewer.events))
         self.assertFalse(any(e[0] in ("put", "delete") for e in fake.events))  # qa_agent.py itself never wrote
-        self.assertEqual(invoke_hold.read_marker(marker, "qa-ci-held")[0], True)
+        self.assertEqual(invoke_hold.read_marker(marker, HELD_ID)[0], True)
         self.assertEqual(json.load(open(marker))["invocations"], 2)
         self.assertEqual(flags["harness_ended"], "true")
 
@@ -783,14 +798,14 @@ class InvokeHoldMainTest(MainTwoPassTest):
         for stop in (None, "tool_use", "tool_result"):
             fake, report, flags, path, marker = self.run_held(FakeHarness(ADMIN_READ, stop=stop))
             self.assertEqual(flags["harness_ended"], "false", stop)
-            ok, why = invoke_hold.read_marker(marker, "qa-ci-held")
+            ok, why = invoke_hold.read_marker(marker, HELD_ID)
             self.assertFalse(ok, stop)
             self.renewer.halt()
             with contextlib.redirect_stdout(io.StringIO()):
                 done, msg = cli.close(fake, "bucket", path, marker)
             self.assertFalse(done, stop)
             self.assertIn("lease kept", msg)
-            self.assertEqual(fake.lease()["runId"], "qa-ci-held", stop)
+            self.assertEqual(fake.lease()["runId"], HELD_ID, stop)
             self.assertGreaterEqual(parse(fake.lease()["expiresAt"]),
                                     self.t0 + invoke_hold.SPEC["harnessTimeoutSeconds"], stop)
 
@@ -805,7 +820,7 @@ class InvokeHoldMainTest(MainTwoPassTest):
                 return {"stream": stream()}
         fake, report, flags, path, marker = self.run_held(LateReset(ADMIN_READ))
         self.assertEqual(flags["harness_ended"], "false")
-        self.assertIn("stream error", invoke_hold.read_marker(marker, "qa-ci-held")[1])
+        self.assertIn("stream error", invoke_hold.read_marker(marker, HELD_ID)[1])
 
     def test_an_interrupt_mid_stream_is_not_ended_and_keeps_the_lease(self):
         # Review finding 1: GitHub cancels a job with SIGINT, which Python raises as KeyboardInterrupt mid-stream. That
@@ -830,7 +845,7 @@ class InvokeHoldMainTest(MainTwoPassTest):
         with contextlib.redirect_stdout(io.StringIO()):
             done, msg = cli.close(fake_of(self), "bucket", path, marker)
         self.assertFalse(done, msg)
-        self.assertEqual(fake_of(self).lease()["runId"], "qa-ci-held")
+        self.assertEqual(fake_of(self).lease()["runId"], HELD_ID)
 
     def test_a_hold_that_fails_for_the_second_pass_withholds_the_verdict(self):
         test = self
@@ -872,6 +887,192 @@ class InvokeHoldMainTest(MainTwoPassTest):
         done, msg = cli.close(fake, "bucket", path, marker)
         self.assertTrue(done, msg)
         self.assertIsNone(fake.lease())
+
+
+class HarnessShapeTest(unittest.TestCase):
+    """harness_shape.problems() against botocore 1.43.120's InvokeHarness constraints, each check and its side."""
+    OK = {"harnessArn": HARNESS_ARN, "runtimeSessionId": "q" * 33, "actorId": "ci-pipeline", "messages": []}
+
+    def one(self, **change):
+        import harness_shape
+        params = {**self.OK, **change}
+        for k in [k for k, v in change.items() if v is None]:
+            params.pop(k)
+        return harness_shape.problems(params)
+
+    def test_a_valid_call_has_no_problem(self):
+        self.assertEqual(self.one(), [])
+        self.assertEqual(self.one(runtimeSessionId="q" * 100), [])
+
+    def test_each_check_and_the_side_that_enforces_it(self):
+        # Sides as probed with botocore 1.43.120's ParamValidator (fixtures/invoke_harness_shape.json: checksEvidence).
+        cases = {"min": (dict(runtimeSessionId="q" * 32), "client"),
+                 "required": (dict(messages=None), "client"),
+                 "unknown": (dict(bogus="x"), "client"),
+                 "type": (dict(actorId=5), "client"),
+                 "type bool is not int": (dict(maxIterations=True), "client"),
+                 "max": (dict(runtimeSessionId="q" * 101), "server"),
+                 "pattern start": (dict(runtimeSessionId="-" + "q" * 40), "server"),
+                 "pattern inside": (dict(runtimeSessionId="q" * 40 + ".x"), "server"),
+                 "arn pattern": (dict(harnessArn="arn"), "server")}
+        for label, (change, side) in cases.items():
+            found = self.one(**change)
+            self.assertEqual(len(found), 1, (label, found))
+            self.assertEqual(found[0][0], side, label)
+
+
+class SessionIdFixTest(MainTwoPassTest):
+    """qa-session-id-fix: the live window's run 46251365307 sent a 19-character runtimeSessionId (minimum 33)."""
+    WF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows", "ui-qa-agent.yml")
+
+    def test_the_workflow_session_id_is_valid_for_invoke_harness(self):
+        import harness_shape
+        text = open(self.WF, encoding="utf-8").read()
+        job = text[text.index("\n  qa:\n"):]
+        tmpl = re.search(r"^      QA_SESSION_ID: (.+)$", job, re.M).group(1).strip()
+        for run_id in ("1", "46251365307", "9" * 20):
+            for attempt in ("1", "99"):
+                sid = tmpl.replace("${{ github.run_id }}", run_id).replace("${{ github.run_attempt }}", attempt)
+                self.assertNotIn("${{", sid)
+                for one in (sid, f"{sid}-admin"):
+                    params = {"harnessArn": HARNESS_ARN, "runtimeSessionId": one, "actorId": "ci-pipeline", "messages": []}
+                    self.assertEqual(harness_shape.problems(params), [], one)
+
+    def test_the_shape_is_the_pinned_botocores(self):
+        import harness_shape
+        text = open(self.WF, encoding="utf-8").read()
+        pin = re.search(r"pip install boto3==([0-9.]+)", text).group(1)
+        self.assertEqual(harness_shape.SHAPE["source"]["version"], pin)  # boto3 and botocore share the version
+        rid = harness_shape.SHAPE["members"]["runtimeSessionId"]
+        self.assertEqual((rid["min"], rid["max"], rid["pattern"]), (33, 100, "[a-zA-Z0-9][a-zA-Z0-9-_]*"))
+        self.assertEqual(harness_shape.problems({"harnessArn": HARNESS_ARN, "runtimeSessionId": "qa-ci-46251365307-1",
+                                                 "messages": []})[0][0], "client")  # what the live window hit
+
+    def test_a_short_session_id_is_refused_before_the_lease_and_any_rotation(self):
+        fake, report, flags = self.run_main(ADMIN_READ, extra=("--session-id", "qa-ci-46251365307-1"))
+        self.assertEqual((self.rc, fake.invocations, flags["overall"]), (2, [], "UNKNOWN"))
+        self.assertEqual([e for e in fake.events if e[0] in ("put", "rotate")], [])
+        self.assertIn("runtimeSessionId", report["note"])
+
+    def test_a_short_session_id_is_refused_before_adopting_a_held_lease(self):
+        fake = FakeHarness(ADMIN_READ)
+        path = LeaseHeldTest.held(self, fake, run_id="qa-ci-46251365307-1", renewer=False)
+        fake, report, _ = self.run_main(ADMIN_READ, fake=fake,
+                                        extra=("--lease-held", path, "--session-id", "qa-ci-46251365307-1"))
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertEqual([e for e in fake.events if e[0] == "rotate"], [])
+        self.assertIn("runtimeSessionId", report["note"])
+
+    def test_the_exit_codes_are_distinct(self):
+        import qa_agent
+        codes = {"blocking findings": 1, "refused": 2, "not started": qa_agent.EXIT_NOT_STARTED,
+                 "invoke failed": qa_agent.EXIT_INVOKE_FAILED, "stage error": qa_agent.EXIT_STAGE_ERROR}
+        self.assertEqual(len(set(codes.values())), len(codes))
+        self.assertEqual((qa_agent.EXIT_NOT_STARTED, qa_agent.EXIT_INVOKE_FAILED), (3, 4))
+        fake, report, flags = self.run_main(ADMIN_READ)
+        self.assertEqual((self.rc, flags["harness_call"]), (0, "ok"))
+
+    def test_a_param_validation_error_from_elsewhere_is_not_labelled_not_started(self):
+        # Review: the label must follow where the error came from, not its type.
+        import qa_agent
+        real = invoke_hold.InvokeGuard.before
+        def boom(guard):
+            raise qa_agent.ParamValidationError(report="from the hold write, not from invoke_harness")
+        invoke_hold.InvokeGuard.before = boom
+        try:
+            fake, report, flags = self.run_main(ADMIN_READ)
+        finally:
+            invoke_hold.InvokeGuard.before = real
+        self.assertEqual(fake.invocations, [])
+        self.assertEqual((self.rc, flags["harness_call"]), (qa_agent.EXIT_STAGE_ERROR, "error"))
+
+    def test_a_stage_bug_with_no_call_in_doubt_is_an_error_with_its_traceback(self):
+        import qa_agent
+        real = qa_agent.merge_reports
+        qa_agent.merge_reports = lambda passes: {}["no such key"]
+        try:
+            fake, report, flags = self.run_main(ADMIN_READ)
+        finally:
+            qa_agent.merge_reports = real
+        self.assertEqual(len(fake.invocations), 2)  # both passes ended normally before the bug
+        self.assertEqual((self.rc, flags["harness_call"]), (qa_agent.EXIT_STAGE_ERROR, "error"))
+        self.assertIn("Traceback (most recent call last)", self.stderr.getvalue())
+        self.assertIn("KeyError", self.stderr.getvalue())
+        self.assertEqual(fake.events[-1], ("delete", "ok"))  # nothing in doubt: the lease is released
+
+    def test_a_cancel_still_propagates(self):
+        fake = self.rejecting(KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_main(ADMIN_READ, fake=fake)
+
+    def test_the_workflow_fails_on_a_harness_call_that_failed_or_never_started(self):
+        st = workflow_steps(self.WF, "qa"); names = [x["name"] for x in st]
+        step = st[names.index("Fail check if the harness call failed")]
+        self.assertIn("always()", step["if"])
+        self.assertGreater(names.index("Fail check if the harness call failed"), names.index("Release the UI harness lease"))
+        text = open(self.WF, encoding="utf-8").read()
+        block = text[text.index("name: Fail check if the harness call failed"):]
+        block = block[:block.index("\n      - ")]
+        self.assertIn("steps.qa.outputs.harness_call", block)
+        arms = dict(re.findall(r"^\s+([a-z-]+)\) (.*)$", block, re.M))  # the case arms, not comments
+        self.assertEqual(set(arms), {"not-started", "failed", "error"})
+        for kind, cmd in arms.items():
+            self.assertIn("::error::", cmd, kind)
+            self.assertTrue(cmd.rstrip().endswith("exit 1;;"), kind)
+
+    def test_the_admin_passs_id_is_checked_too(self):
+        # 95 characters is fine for the viewer pass; with "-admin" it is 101, over the service's maximum.
+        sid = "q" * 95
+        fake, report, _ = self.run_main(ADMIN_READ, extra=("--session-id", sid))
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertEqual([e for e in fake.events if e[0] in ("put", "rotate")], [])
+        self.assertIn("at most 100", report["note"])
+
+    def test_a_service_side_problem_is_refused_up_front_too(self):
+        # botocore would send a bad ARN and the service would refuse it: still refused here, before the lease.
+        fake, report, _ = self.run_main(ADMIN_READ, extra=("--harness-arn", "arn:aws:bedrock-agentcore:us-east-1:0:harness/x"))
+        self.assertEqual((self.rc, fake.invocations), (2, []))
+        self.assertEqual([e for e in fake.events if e[0] in ("put", "rotate")], [])
+        self.assertIn("harnessArn", report["note"])
+
+    def rejecting(self, error):
+        class Rejecting(FakeHarness):
+            def invoke_harness(self, **kw):
+                raise error
+        return Rejecting(ADMIN_READ)
+
+    def test_a_param_validation_error_from_the_call_is_not_started_and_releases(self):
+        import qa_agent
+        fake = self.rejecting(qa_agent.ParamValidationError(report="Invalid length for parameter x"))
+        fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+        self.assertEqual(fake.events[-1], ("delete", "ok"))   # released at once: nothing was sent
+        self.assertIsNone(fake.lease())
+        # Commander, run #251: the step reported success though nothing was invoked. A distinct exit code and outputs.
+        self.assertEqual(self.rc, qa_agent.EXIT_NOT_STARTED)
+        self.assertEqual((flags["overall"], flags["harness_call"]), ("UNKNOWN", "not-started"))
+        self.assertIn("ParamValidationError", report["note"])
+
+    def test_any_other_error_from_the_call_still_keeps_the_lease(self):
+        import qa_agent
+        class Sub(qa_agent.ParamValidationError):
+            pass
+        for err in (S3Error("ValidationException", 400), TimeoutError("read timed out"), Sub(report="x")):
+            fake = self.rejecting(err)
+            fake, report, flags = self.run_main(ADMIN_READ, fake=fake)
+            self.assertNotIn(("delete", "ok"), fake.events, type(err).__name__)
+            self.assertIsNotNone(fake.lease(), type(err).__name__)
+            self.assertEqual(self.rc, qa_agent.EXIT_INVOKE_FAILED, type(err).__name__)
+            self.assertEqual((flags["overall"], flags["harness_call"]), ("UNKNOWN", "failed"), type(err).__name__)
+
+    def test_the_marker_says_not_started(self):
+        import qa_agent
+        fake = self.rejecting(qa_agent.ParamValidationError(report="x"))
+        path = LeaseHeldTest.held(self, fake, renewer=True)
+        marker = os.path.join(os.path.dirname(path), "ended.json")
+        self.run_main(ADMIN_READ, fake=fake, extra=("--lease-held", path, "--session-id", HELD_ID, "--ended-marker", marker))
+        m = json.load(open(marker))
+        self.assertEqual((m["ended"], m["invocations"]), (True, 1))
+        self.assertIn("not started", m["reasons"][0])
 
 
 class OwnLockHoldTest(MainTwoPassTest):
@@ -1050,6 +1251,43 @@ class RenewerHoldTest(unittest.TestCase):
         self.assertEqual(sum(1 for e in s3.events if e == ("put", "ok")) - seen["puts"], 1 + 3)  # the hold beat + 3
 
 
+class RenewerOwnerTest(unittest.TestCase):
+    def test_the_renewer_keeps_the_leases_owner(self):
+        # Live window 46251365307: the renewer rebuilt the lease with owner "" and the busy message showed "()".
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-9", path, wait=0, owner="ci:9", spawn=False, clock=clock, sleep=clock.sleep)
+        invoke_hold.request_hold(path, invoke_hold.hold_for(clock.t))
+        start, stop = clock.t, {"now": False, "installed": True}
+        def sleep(sec):
+            clock.t += sec
+            stop["now"] = clock.t >= start + 2
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.hold(lambda: s3, "bucket", path, clock=clock, sleep=sleep, stop=stop, owner="ci:9")
+        self.assertEqual(s3.lease()["owner"], "ci:9")
+        self.assertIn(invoke_hold.SPEC["holdField"], s3.lease())
+
+    def test_the_hold_command_passes_the_jobs_owner(self):
+        import harness_lock_cli as cli
+        s3, clock = FakeS3Lease(), Clock()
+        path = os.path.join(tempfile.mkdtemp(), "lease.json")
+        cli.acquire(s3, "bucket", "run-7", path, wait=0, owner="ci:7", spawn=False, clock=clock, sleep=clock.sleep)
+        seen = {}
+        real_factory, real_hold = cli.s3_factory, cli.hold
+        cli.s3_factory = lambda region, run_id: ((lambda: s3), "web identity")
+        cli.hold = lambda factory, bucket, state, **kw: (seen.update(kw), 0)[1]
+        saved = os.environ.get("GITHUB_RUN_ID")
+        os.environ["GITHUB_RUN_ID"] = "7"
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["hold", "--state", path, "--bucket", "b1"])
+        finally:
+            cli.s3_factory, cli.hold = real_factory, real_hold
+            os.environ.pop("GITHUB_RUN_ID") if saved is None else os.environ.__setitem__("GITHUB_RUN_ID", saved)
+        self.assertEqual(seen.get("owner"), "ci:7")
+
+
 class RenewerHoldRetryTest(unittest.TestCase):
     def test_a_hold_whose_write_failed_is_tried_again_next_second(self):
         import harness_lock_cli as cli
@@ -1202,7 +1440,7 @@ class RenewerMainTest(unittest.TestCase):
         seen, sentinel = {}, object()
         real_factory, real_hold = cli.s3_factory, cli.hold
         cli.s3_factory = lambda region, run_id: (seen.update(region=region, run_id=run_id), (sentinel, "web identity"))[1]
-        cli.hold = lambda factory, bucket, state: (seen.update(factory=factory, bucket=bucket, state=state), 0)[1]
+        cli.hold = lambda factory, bucket, state, **kw: (seen.update(factory=factory, bucket=bucket, state=state), 0)[1]
         try:
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 rc = cli.main(["hold", "--state", path, "--bucket", "b1", "--region", "eu-west-1"])

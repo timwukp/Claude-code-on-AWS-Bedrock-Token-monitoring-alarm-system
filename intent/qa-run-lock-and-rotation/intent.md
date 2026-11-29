@@ -7,7 +7,7 @@ place; the owner deployed it before this chain merges.
 - **Author:** Claude (AI agent)
 - **Date:** 2026-11-28
 - **Accepted-by:** Tim WU (2026-11-28; re-accepted 2026-11-29 with the hold: "接受並核准", in the session that built it)
-- **Status:** accepted
+- **Status:** shipped
 
 ## Problem
 - **Nothing stops two signed-in runs overlapping on the shared dev app.** Two PRs, or a PR and the Ops Console's Run
