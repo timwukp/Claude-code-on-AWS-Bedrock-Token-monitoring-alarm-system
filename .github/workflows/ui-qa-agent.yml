@@ -23,6 +23,11 @@ on:
         description: 'Target URL to test. Empty = vars.TARGET_URL. Its origin must be in vars.QA_URL_ALLOWLIST (empty = the origin of TARGET_URL), or the run is refused before any agent call.'
         required: false
         default: ''
+      leak_probe:
+        description: 'B4 v3 live check only: right after the sign-in script, the agent reads the page once (get_html) and reports whether any input still has a value. Off for every normal run.'
+        required: false
+        type: boolean
+        default: false
 
 # One qa run per PR at a time. Two pushes 29 s apart on #64 ran concurrently against the same site and
 # harness: one run was terminated mid-exploration, the other's invoke returned an empty stream.
@@ -233,6 +238,7 @@ jobs:
         env:
           INPUT_URL: ${{ github.event.inputs.url }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          QA_LEAK_PROBE: ${{ github.event.inputs.leak_probe == 'true' && '1' || '' }}
         run: |
           # `set -o pipefail` so a non-zero qa_agent exit isn't masked by `tee`. The agent also
           # writes blocking=/findings= to $GITHUB_OUTPUT, which is what the Bug-Fix stage gates on,

@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Date:** 2026-11-29
 - **Accepted-by:** Tim WU (2026-11-29, relayed verbatim by the commander, the owner's team lead: "采用推荐方案", "agree all , pls do", "选 B")
-- **Status:** accepted
+- **Status:** shipped
 
 ## Problem
 - **Every UI QA run puts the plaintext QA password into the model's context.** STEP 0 had the agent read it from

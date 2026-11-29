@@ -6,6 +6,17 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Security — the sign-in script submits and clears the field itself (B4 v3, qa-login-handoff-v3)
+- **B4's first live run leaked the admin password through a read.** The v2 script left the filled form for the agent
+  to click, and the admin pass's `get_html` of the sign-in page returned the value (QA: admin 6 hits, viewer 0).
+- **v3 submits the form, waits (at most 5 s) until the submit is consumed, then clears the password field**, and
+  returns `{filled, status, form, field, submitted, cleared}`. The prompt no longer asks the agent to click Sign in or
+  to read the sign-in page.
+- **The 4a on the real dev app:** 3 sign-ins reached the shell with nothing left to read, and a wrong password was
+  refused. QA found 0 hits in every sink, a fixed wrong-password literal included.
+- **`leak_probe`** (a workflow_dispatch input, off by default) makes the agent do the read that leaked, once, and report
+  only whether a password input still had a value. (PR #142)
+
 ### Security — the QA login never enters the UI agent's context (B4, qa-login-handoff)
 - **The agent no longer reads or types the QA password.** Before each pass the reset broker writes the current login
   to a dedicated bucket and returns a 300 s presigned GET. The prompt carries one fixed sign-in script

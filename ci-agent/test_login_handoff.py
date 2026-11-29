@@ -40,7 +40,8 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(lh.SPEC["template"].encode()).hexdigest(), lh.SPEC["templateSha256"])
         self.assertEqual(lh.SPEC["template"].count(lh.SPEC["placeholder"]), 1)
         self.assertLessEqual(lh.SPEC["expiresSeconds"], 300)
-        self.assertEqual(lh.SPEC["version"], 2)  # v2: the user field may be email or username (Harness demo page)
+        self.assertEqual(lh.SPEC["version"], 3)  # v3: submit, then clear (live run 46280511072); v2: email or username
+        self.assertEqual(lh.SPEC["returnKeys"], ["filled", "status", "form", "field", "submitted", "cleared"])
         self.assertEqual(lh.SPEC["userFieldSelectors"], ["input[name='email']", "input[name='username']", "input[type='email']"])
         for sel in lh.SPEC["userFieldSelectors"] + lh.SPEC["passwordFieldSelectors"]:
             self.assertIn(sel, lh.SPEC["template"])
@@ -61,7 +62,7 @@ class SpecTest(unittest.TestCase):
 
     def test_a_changed_script_is_not_the_handoff(self):
         s = lh.script_for(URL)
-        changed = s.replace("field: u.name || u.type}", "field: u.name || u.type, c}")
+        changed = s.replace('p.value === ""}', 'p.value === "", c}')
         self.assertNotEqual(changed, s)  # the edit must really change the script, or this test proves nothing
         for bad in (changed,
                     s + ";", s.replace("set(p, c.password)", "set(p, c.password); console.log(c)")):
@@ -79,6 +80,34 @@ class PromptTest(unittest.TestCase):
             self.assertIn(lh.script_for(URL), p, persona)
             self.assertIn("evaluate", p[p.index("STEP 0"):p.index("STEP 2")], persona)
 
+    def test_step_1_says_no_read_and_no_click_and_names_submitted_and_cleared(self):
+        # v3 (live run 46280511072): nothing between the script and the app shell may read the sign-in page.
+        for persona, p in prompts().items():
+            step1 = p[p.index("STEP 1"):p.index("STEP 2")]
+            self.assertIn("Do not read the", step1, persona)
+            self.assertIn("do not click Sign in", step1, persona)
+            for k in ('"submitted"', '"cleared"'):
+                self.assertIn(k, step1, persona)
+            self.assertNotIn("LEAK PROBE", p, persona)  # off by default
+
+    def test_the_admin_step_allows_no_click_and_no_read_of_the_sign_in_page(self):
+        admin = prompts()["admin"]
+        allowed = admin[admin.index("Browser actions allowed in this pass:"):]
+        allowed = allowed[:allowed.index("\n\n") if "\n\n" in allowed else None]
+        self.assertIn("No typing, no click", allowed)
+        self.assertIn("never on the sign-in page", allowed)
+        self.assertNotIn("click (", allowed)
+
+    def test_the_leak_probe_is_one_read_reported_as_a_boolean(self):
+        kw = dict(region="us-east-1", bucket="b", run_prefix="pr-1", handoff_script=lh.script_for(URL), leak_probe=True)
+        for p in (build_prompt("viewer", **kw), build_prompt("admin", admin_pages=["https://app.example/settings"], **kw)):
+            probe = p[p.index("LEAK PROBE"):p.index("STEP 2")]
+            self.assertIn("get_html ONCE", probe)
+            self.assertIn('"signin_read_has_value"', probe)
+            self.assertIn("Do not copy its content", probe)
+            # 4a (16:13Z): "any input" counted the email field that stays after a failed sign-in; password inputs only.
+            self.assertIn("password input (type=password)", probe)
+
     def test_build_prompt_refuses_anything_but_the_handoff_script(self):
         for bad in ("document.title", lh.script_for(URL) + ";", ""):
             with self.assertRaises(ValueError, msg=bad[-30:]):
@@ -91,27 +120,48 @@ class PromptTest(unittest.TestCase):
 
 
 class ScriptUnderDomTest(unittest.TestCase):
-    """Proposal test 2: under a DOM stub, the script fills the form from the fetched JSON and returns no credential."""
+    """Proposal test 2, v3: under a DOM stub with an app-like submit handler, the script fills the form, submits it
+    itself, waits (bounded) until the submit has been consumed (the app's auth request started, or the form left the
+    page), then clears the password field. It returns no credential, and leaves no password in the DOM for a later
+    read (live run 46280511072: an admin get_html after a v2 fill echoed the password)."""
     STUB = r"""
-const out = {events: []};
+const out = {authBodies: [], events: []};
 class Event { constructor(t, o) { this.type = t; this.bubbles = !!(o && o.bubbles); } }
-const proto = {}; Object.defineProperty(proto, "value", {set(v) { this._v = v; }, get() { return this._v; }, configurable: true});
+const proto = {}; Object.defineProperty(proto, "value", {set(v) { this._v = v; }, get() { return this._v === undefined ? "" : this._v; }, configurable: true});
 globalThis.HTMLInputElement = function () {}; HTMLInputElement.prototype = proto;
-const mk = (n, t) => { const el = Object.create(proto); el.name = n; el.type = t; el.dispatchEvent = (e) => out.events.push([n || t, e.type, e.bubbles]); return el; };
-const PAGES = {ok: [mk("email", "email"), mk("password", "password")], "403": [mk("email", "email"), mk("password", "password")],
-               username: [mk("username", "text"), mk("password", "password")], typeonly: [mk("", "email"), mk("", "password")],
-               noform: [], nopassword: [mk("username", "text")]};
-const list = PAGES[MODE];
-const inputs = {email: list.find((x) => x.name === "email" || (!x.name && x.type === "email")) || list.find((x) => x.name === "username"),
-                password: list.find((x) => x.type === "password")};
-globalThis.Event = Event;
-globalThis.document = {querySelector: (s) => { const m = /input\[(name|type)='(\w+)'\]/.exec(s); if (!m) return null;
-  return list.find((x) => (m[1] === "name" ? x.name : x.type) === m[2]) || null; }};
-globalThis.fetch = async (u) => { out.url = u; return MODE === "403" ? {ok: false, status: 403, json: async () => ({})}
-                                         : {ok: true, status: 200, json: async () => ({email: "qa@example.test", password: CANARY})}; };
-Promise.resolve(eval(SCRIPT)).then((ret) => {
-  console.log(JSON.stringify({ret, email: inputs.email && inputs.email._v, password: inputs.password && inputs.password._v, out}));
-});
+globalThis.Event = Event; globalThis.window = globalThis;
+const attached = new Set();
+const mk = (n, t) => { const el = Object.create(proto); el.name = n; el.type = t; el.dispatchEvent = (e) => out.events.push([n || t, e.type]); attached.add(el); return el; };
+const user = MODE === "username" ? mk("username", "text") : mk("email", "email");
+const pw = mk("password", "password");
+const handler = () => {  // the app reads the form synchronously at submit, like a React onSubmit
+  const body = {u: user.value, p: pw.value};
+  if (MODE === "noauth") return;
+  setTimeout(async () => {
+    await window.fetch("https://cognito-idp.example/auth", {body: JSON.stringify(body)});
+    out.authBodies.push(body);
+    if (MODE !== "wrong") setTimeout(() => { attached.delete(user); attached.delete(pw); }, 30);  // signed in: the form goes
+  }, 20);
+};
+const button = {click: () => { out.clicked = true; handler(); }};
+const form = {querySelector: (s) => (MODE === "nobutton" || MODE === "requestsubmit" ? null : (/submit/.test(s) ? button : null)),
+              requestSubmit: MODE === "nobutton" ? undefined : () => { out.requestSubmitted = true; handler(); }};
+user.form = form; pw.form = form;
+globalThis.document = {
+  querySelector: (s) => { const m = /input\[(name|type)='(\w+)'\]/.exec(s); if (!m) return null;
+    return [user, pw].find((x) => attached.has(x) && (m[1] === "name" ? x.name : x.type) === m[2]) || null; },
+  contains: (el) => attached.has(el)};
+class XHR { send() { out.xhr = true; } } globalThis.XMLHttpRequest = XHR;
+const appFetch = async (u, o) => (String(u).includes("/handoff/")
+  ? {ok: true, status: 200, json: async () => ({email: "qa@example.test", password: CANARY})}
+  : {ok: true, status: 200, json: async () => ({})});
+globalThis.fetch = appFetch;
+const t0 = Date.now();
+Promise.resolve(eval(SCRIPT)).then((ret) => setTimeout(() => {
+  console.log(JSON.stringify({ret, ms: Date.now() - t0, pwInDom: attached.has(pw) ? pw.value : null,
+    authBodies: out.authBodies, fetchRestored: globalThis.fetch === appFetch, sendRestored: XHR.prototype.send.name === "send",
+    clicked: !!out.clicked, requestSubmitted: !!out.requestSubmitted}));
+}, 120));
 """
 
     def run_node(self, mode):
@@ -123,29 +173,51 @@ Promise.resolve(eval(SCRIPT)).then((ret) => {
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout.strip().splitlines()[-1])
 
-    def test_it_fills_the_form_and_returns_only_a_literal(self):
+    def assert_safe(self, res):
+        self.assertNotIn(CANARY, json.dumps(res["ret"]))
+        self.assertIn(res["pwInDom"], (None, ""))  # gone with the form, or cleared: nothing for a later get_html
+        self.assertTrue(res["fetchRestored"] and res["sendRestored"])
+
+    def test_a_sign_in_is_filled_submitted_and_cleared(self):
         res = self.run_node("ok")
-        self.assertEqual(res["ret"], {"filled": True, "status": 200, "form": True, "field": "email"})
-        self.assertNotIn(CANARY, json.dumps(res["ret"]))
-        self.assertEqual((res["email"], res["password"]), ("qa@example.test", CANARY))
-        self.assertEqual(res["out"]["events"], [["email", "input", True], ["password", "input", True]])
-        self.assertEqual(res["out"]["url"], URL)
+        self.assertEqual(res["ret"], {"filled": True, "status": 200, "form": True, "field": "email",
+                                      "submitted": True, "cleared": True})
+        self.assertEqual(res["authBodies"], [{"u": "qa@example.test", "p": CANARY}])  # the app still got the password
+        self.assertTrue(res["clicked"])
+        self.assert_safe(res)
 
-    def test_a_username_page_and_a_type_only_page_are_filled_too(self):
-        # v2: the Harness demo page (app/demo-frontend/index.html) names its user field "username".
+    def test_a_wrong_password_leaves_an_empty_field_on_the_form(self):
+        res = self.run_node("wrong")
+        self.assertEqual((res["ret"]["submitted"], res["ret"]["cleared"]), (True, True))
+        self.assertEqual(res["pwInDom"], "")
+        self.assertEqual(len(res["authBodies"]), 1)
+        self.assert_safe(res)
+
+    def test_the_username_page(self):
         res = self.run_node("username")
-        self.assertEqual(res["ret"], {"filled": True, "status": 200, "form": True, "field": "username"})
-        self.assertEqual((res["email"], res["password"]), ("qa@example.test", CANARY))
-        self.assertNotIn(CANARY, json.dumps(res["ret"]))
-        res = self.run_node("typeonly")
-        self.assertEqual(res["ret"], {"filled": True, "status": 200, "form": True, "field": "email"})
+        self.assertEqual((res["ret"]["field"], res["ret"]["submitted"], res["ret"]["cleared"]), ("username", True, True))
+        self.assert_safe(res)
 
-    def test_a_refused_fetch_or_a_missing_form_fills_nothing(self):
-        self.assertEqual(self.run_node("403")["ret"], {"filled": False, "status": 403})
-        for mode in ("noform", "nopassword"):
-            res = self.run_node(mode)
-            self.assertEqual(res["ret"], {"filled": False, "status": 200, "form": False}, mode)
-            self.assertNotIn(CANARY, json.dumps(res), mode)
+    def test_no_auth_request_waits_a_bounded_time_then_clears(self):
+        res = self.run_node("noauth")
+        self.assertEqual((res["ret"]["submitted"], res["ret"]["cleared"]), (False, True))
+        self.assertGreaterEqual(res["ms"], 4900)
+        self.assertLess(res["ms"], 8000)
+        self.assertEqual(res["pwInDom"], "")
+        self.assert_safe(res)
+
+    def test_a_form_without_a_submit_button_is_submitted_by_request_submit(self):
+        res = self.run_node("requestsubmit")
+        self.assertEqual((res["ret"]["submitted"], res["ret"]["cleared"]), (True, True))
+        self.assertEqual((res["clicked"], res["requestSubmitted"]), (False, True))
+        self.assertEqual(res["authBodies"], [{"u": "qa@example.test", "p": CANARY}])
+        self.assert_safe(res)
+
+    def test_no_submit_control_is_not_submitted_and_still_cleared(self):
+        res = self.run_node("nobutton")
+        self.assertEqual((res["ret"]["submitted"], res["ret"]["cleared"]), (False, True))
+        self.assertEqual(res["authBodies"], [])
+        self.assert_safe(res)
 
 
 class AuditTest(unittest.TestCase):
@@ -176,6 +248,14 @@ class AuditTest(unittest.TestCase):
         for script in ("document.querySelector(\"input[type=password]\").value", "document.getElementById('pwd').value"):
             self.assertEqual(audit_actions([browser("evaluate", script=script)], strict=False)["readonly"], "violated", script)
         self.assertEqual(audit_actions([self.HANDOFF], strict=False)["readonly"], "ok")  # the handoff names one, by design
+
+    def test_reading_the_password_field_after_sign_in_is_a_violation(self):
+        # QA guard B12's pairing case: the handoff, then a script that reads input[type=password].value.
+        for strict in (False, True):
+            a = audit_actions([browser("navigate", url="https://app.example/"), self.HANDOFF,
+                               browser("evaluate", script="document.querySelector('input[type=password]').value")], strict=strict)
+            self.assertEqual(a["readonly"], "violated", strict)
+            self.assertIn("names a password field", " ".join(a["violations"]))
 
     def test_any_tool_input_naming_the_secret_store_is_a_violation(self):
         for call in ({"tool": "shell", "input": {"command": "python3 -c 'boto3.client(\"secretsmanager\")'"}},
