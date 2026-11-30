@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Date:** 2026-11-30
 - **Accepted-by:** Tim WU (2026-11-30, relayed verbatim by the commander, the owner's team lead: "同意 v3")
-- **Status:** accepted
+- **Status:** shipped
 
 ## Problem
 - **B4's first live run (46280511072) leaked the admin password through a read, not through typing.** The v2 script

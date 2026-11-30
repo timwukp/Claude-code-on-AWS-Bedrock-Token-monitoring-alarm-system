@@ -3,7 +3,7 @@
 - **Chain:** `intent/qa-login-handoff-v3/` · **Branch:** `feat/qa-login-handoff-v3` off `main@1208ab7` · **Issue:** #141 · **PR:** #142
 - **Follows:** feature 57 (B4, #140), whose first live run failed check (f)
 - **Date:** 2026-11-30
-- **Verdict:** PASS offline and on the 4a probe. The live check (one CI run with `leak_probe=true`) follows the merge
+- **Verdict:** PASS, offline, on the 4a probe and live: run 46330665249 (`leak_probe=true`), QA's sink_check 0 hits in both passes, every sink. The result is in feature 57's report
 
 ## What this report has to say plainly
 - **B4's first live run (46280511072) still leaked the admin password, through a read.**
