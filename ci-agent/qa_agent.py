@@ -281,6 +281,10 @@ CREDENTIAL_FIELD = re.compile(r"e-?mail|password|user", re.I)
 NON_GET = re.compile(r"""(?:method["']?\s*[:=]\s*["'`]?|\.open\s*\(\s*["'`]|\s-X\s*|--request[\s=]+|requests\.)"""
                      r"(?:post|put|patch|delete)\b|\.(?:submit|requestSubmit)\s*\(|sendBeacon", re.I)
 CLICK_IN_SCRIPT = re.compile(r"\.click\s*\(|dispatchEvent\s*\(", re.I)
+# A dotted JS method call (`of.apply(this, arguments)`, `fn.call(x)`, `fn.bind(x)`) names no control. Live run 46357338943
+# flagged a fetch wrapper's `.apply(` next to a click on the read-only "Estimate" button (item 17e; console #23 has the
+# same strip). Only the dotted call is removed: `#apply`, `[aria-label=Apply]` or a button whose text is Apply still match.
+JS_METHOD_CALL = re.compile(r"\.(?:apply|call|bind)\s*\(")
 # What the admin pass may do at all (ADMIN_STEP names the same set; click/type/press_key are
 # allowed only on the sign-in form and are checked separately below).
 ADMIN_READ_ACTIONS = {"init_session", "navigate", "screenshot", "get_text", "get_html", "list_tabs",
@@ -345,7 +349,7 @@ def audit_actions(calls: list, strict: bool) -> dict:
         # beside the sign-in button is still caught: only the sign-in reference is removed before matching.
         elif kind in ("evaluate", "execute_cdp") and (
                 NON_GET.search(script)
-                or (CLICK_IN_SCRIPT.search(script) and WRITE_CONTROL.search(SIGN_IN.sub(" ", script)))):
+                or (CLICK_IN_SCRIPT.search(script) and WRITE_CONTROL.search(JS_METHOD_CALL.sub(" ", SIGN_IN.sub(" ", script))))):
             violations.append(f"{kind}: script that clicks a write-type control or sends a non-GET request")
         elif strict:
             if kind == "click" and not SIGN_IN.search(target):
