@@ -70,7 +70,9 @@ describe('QaBrokerStack (feature-53)', () => {
     expect(mine).toHaveLength(1);
     const got = statements(mine[0]).map((s) => ({ sid: s.Sid, actions: [s.Action].flat().sort(), resources: JSON.stringify(s.Resource) }));
     const bySid = Object.fromEntries(got.map((g) => [g.sid ?? 'logs', g]));
-    expect(Object.keys(bySid).sort()).toEqual(['ReadTheLease', 'ResetOnlyInThisPool', 'TheHandoffObjects', 'TheQaLoginSecrets', 'logs']);
+    expect(Object.keys(bySid).sort()).toEqual(['HoldTheLeaseForTheBackstop', 'ReadTheLease', 'ResetOnlyInThisPool', 'TheHandoffObjects', 'TheQaLoginSecrets', 'logs']);
+    // item 8: the backstop takes and releases the lease itself (qa-broker-backstop.test.ts C3 pins the resource)
+    expect(bySid.HoldTheLeaseForTheBackstop.actions).toEqual(['s3:DeleteObject', 's3:PutObject']);
     // B4: put, read (for the presigned GET it signs) and delete handoff objects, under handoff/ only, in its own bucket
     expect(bySid.TheHandoffObjects.actions).toEqual(['s3:DeleteObject', 's3:GetObject', 's3:GetObjectTagging', 's3:PutObject', 's3:PutObjectTagging']);
     expect(bySid.TheHandoffObjects.resources).toMatch(/HandoffBucket.*Arn.*\/handoff\/\*/);

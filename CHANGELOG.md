@@ -6,6 +6,20 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Security — demo@'s secret is out of the broker's reach, and a daily backstop rotates the QA logins (item 8, qa-broker-backstop)
+- **C5:** CDK synth refuses a QA login whose secret is protected (the shared demo admin's
+  `token-monitor-demo/login-creds`), given as a name, an ARN or a wildcard. It also refuses a broker spec whose
+  `handoff.neverServe` misses a protected id. `rotate` and `handoff` refuse a protected secret at run time
+  (`forbidden-secret`).
+- **The backstop:** the rule `qa-login-reset-backstop` (daily 18:30 UTC, one target, no input, no retries) sends a
+  Scheduled Event to `qa-login-reset`. The broker then takes the UI harness lease itself (no wait), rotates viewer and
+  admin with sign-out, and releases.
+  - A held lease is a logged skip.
+  - A failure raises, with names and codes only.
+  - Alarms `…-errors` and `…-stale` (no rotation in 3 days) go to the env's security alert topic.
+- **The broker role gains `s3:PutObject`/`s3:DeleteObject` on the lease key only.** Broker spec v3; the lock spec's
+  owner rule names `backstop:<event id>`. (PR #148)
+
 ### Security — the sign-in script submits and clears the field itself (B4 v3, qa-login-handoff-v3)
 - **B4's first live run leaked the admin password through a read.** The v2 script left the filled form for the agent
   to click, and the admin pass's `get_html` of the sign-in page returned the value (QA: admin 6 hits, viewer 0).

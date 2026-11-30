@@ -160,8 +160,8 @@ class World:
 
 class BrokerSpecTest(unittest.TestCase):
     def test_the_spec_is_the_single_source(self):
-        self.assertEqual((SPEC["spec"], SPEC["version"]), ("qa-reset-broker", 2))  # v2: B4's handoff actions
-        self.assertEqual(len(SPEC["checkOrder"]), 3)
+        self.assertEqual((SPEC["spec"], SPEC["version"]), ("qa-reset-broker", 3))  # v3: item 8's protected ids, backstop
+        self.assertEqual(len(SPEC["checkOrder"]), 4)
         self.assertEqual([w.split("(")[0] for w in SPEC["writeOrder"]],
                          ["PutSecretValue", "AdminSetUserPassword", "AdminUserGlobalSignOut", "UpdateSecretVersionStage"])
         self.assertTrue(set(broker.ERRORS) == set(SPEC["errors"]))
@@ -500,6 +500,249 @@ class BrokerLambdaWiringTest(unittest.TestCase):
             for k, v in saved.items():
                 if v is not None:
                     os.environ[k] = v
+
+# ── Item 8: demo@'s secret is protected everywhere, and the scheduled backstop rotates under its own lease ────────────
+class LeaseS3(FakeS3):
+    """FakeS3 whose lease key behaves like S3's conditional writes: ETags, IfNoneMatch='*', IfMatch on put and delete.
+    Every lease call is recorded in `log`."""
+    def __init__(self, lease=None, log=None):
+        super().__init__(lease)
+        self.log = log if log is not None else []
+        self.n = 1
+        self.etags = {LOCK_SPEC["key"]: '"e1"'} if lease is not None else {}
+        self.on_put = None  # hook: called after each non-lease put (a test can move the lease mid-run)
+
+    def get_object(self, Bucket, Key):
+        if Key == LOCK_SPEC["key"]:
+            if Key not in self.objects:
+                raise AwsError("NoSuchKey", status=404)
+            return {"Body": io.BytesIO(self.objects[Key]), "ETag": self.etags[Key]}
+        return super().get_object(Bucket, Key)
+
+    def put_object(self, Bucket, Key, Body, ContentType=None, Tagging=None, **kw):
+        if Key != LOCK_SPEC["key"]:
+            return super().put_object(Bucket, Key, Body, ContentType, Tagging, **kw)
+        self.log.append(("s3.put", tuple(sorted(kw.items()))))
+        if kw.get("IfNoneMatch") == "*" and Key in self.objects:
+            raise AwsError("PreconditionFailed", status=412)
+        if "IfMatch" in kw and self.etags.get(Key) != kw["IfMatch"]:
+            raise AwsError("PreconditionFailed", status=412)
+        self.n += 1
+        self.objects[Key], self.etags[Key] = Body, f'"e{self.n}"'
+        return {"ETag": self.etags[Key]}
+
+    def delete_object(self, Bucket, Key, IfMatch=None):
+        if Key != LOCK_SPEC["key"]:
+            return super().delete_object(Bucket, Key)
+        self.log.append(("s3.delete", IfMatch))
+        if Key not in self.objects:
+            raise AwsError("NoSuchKey", status=404)
+        if IfMatch is not None and self.etags.get(Key) != IfMatch:
+            raise AwsError("PreconditionFailed", status=412)
+        self.objects.pop(Key); self.etags.pop(Key)
+        return {}
+
+
+EVENT = {"version": "0", "id": "1b2c3d4e-0000-4000-8000-00000000abcd", "detail-type": "Scheduled Event",
+         "source": "aws.events", "account": "111122223333", "time": "2026-12-01T18:30:00Z", "region": "us-east-1",
+         "resources": ["arn:aws:events:us-east-1:111122223333:rule/qa-login-reset-backstop"], "detail": {}}
+BACKSTOP_MAP = {**MAP, "demo": {"secretId": DEMO_SECRET, "username": "demo"}}
+
+
+class BackstopWorld:
+    def __init__(self, lease_obj=None, secret_map=MAP, now=NOW):
+        self.calls = []
+        self.s3 = LeaseS3(lease_obj, log=self.calls)
+        self.secrets, self.cognito = FakeSecrets(self.calls), FakeCognito(self.calls)
+        self.secrets._add(DEMO_SECRET, json.dumps({"email": "demo", "password": "demo-Aa1!-keep"}), {"AWSCURRENT"})
+        self.config = broker.Config(user_pool_id=POOL, bucket="qa-bucket", secret_map=secret_map, handoff_bucket="h")
+        self.now = [now]
+
+    def run(self, event=EVENT):
+        return broker.backstop(event, s3=self.s3, secrets=self.secrets, cognito=self.cognito, config=self.config,
+                               clock=lambda: self.now[0], rng=random.Random(7))
+
+    def rotated(self):
+        return [c[1] for c in self.calls if c[0] == "update_secret_version_stage"]
+
+
+class ProtectedSecretTest(unittest.TestCase):
+    def test_the_spec_protects_demo_and_never_serve_covers_it(self):
+        self.assertEqual(SPEC["protectedSecretIds"], [DEMO_SECRET])
+        self.assertTrue(set(SPEC["protectedSecretIds"]) <= set(SPEC["handoff"]["neverServe"]))
+        self.assertTrue(set(SPEC["protectedSecretIds"]).isdisjoint(m["secretId"] for m in MAP.values()))
+
+    def test_rotate_refuses_a_map_entry_that_resolves_to_a_protected_secret(self):
+        arn = f"arn:aws:secretsmanager:us-east-1:111122223333:secret:{DEMO_SECRET}-AbCdEf"
+        for sid in (DEMO_SECRET, arn):
+            w = World()
+            w.config.secret_map = {**MAP, "demo": {"secretId": sid, "username": "demo"}}
+            for action in (w.rotate, w.handoff):
+                self.assertEqual(action(secret="demo"), {"ok": False, "error": "forbidden-secret"}, (sid, action))
+            self.assertEqual(w.calls, [], sid)
+
+    def test_the_real_logins_are_not_protected(self):
+        # The viewer secret's name is demo@'s name + "-viewer" (6 characters, the shape of an ARN suffix): it must pass.
+        for m in MAP.values():
+            self.assertFalse(broker.is_protected(m["secretId"]), m["secretId"])
+        self.assertTrue(broker.is_protected(DEMO_SECRET))
+
+
+class BackstopTest(unittest.TestCase):
+    def test_spec_backstop_block(self):
+        b = SPEC["backstop"]
+        self.assertEqual(b["secrets"], ["viewer", "admin"])
+        self.assertTrue(b["owner"].startswith("backstop:") and b["runId"].startswith("backstop-"))
+        self.assertEqual((b["signOut"], b["waitSeconds"]), (True, 0))
+        self.assertEqual(b["schedule"], "cron(30 18 * * ? *)")
+        self.assertIn("backstop:", LOCK_SPEC["fieldRules"]["owner"])
+        self.assertEqual(SPEC["version"], 3)
+
+    def test_no_lease_rotates_viewer_then_admin_under_a_backstop_lease(self):
+        w = BackstopWorld()
+        seen = []
+        w.s3.on_put = None
+        real_handle = broker.handle
+        def spy(event, **kw):  # the lease that handle() reads is the one the backstop wrote
+            seen.append((event, json.loads(w.s3.objects[LOCK_SPEC["key"]])))
+            return real_handle(event, **kw)
+        broker.handle = spy
+        try:
+            out = w.run()
+        finally:
+            broker.handle = real_handle
+        self.assertEqual(out, {"ok": True, "rotated": ["viewer", "admin"]})
+        kinds = [c[0] for c in w.calls]
+        self.assertEqual(kinds, ["s3.put",
+                                 "put_secret_value", "admin_set_user_password", "admin_user_global_sign_out", "update_secret_version_stage",
+                                 "put_secret_value", "admin_set_user_password", "admin_user_global_sign_out", "update_secret_version_stage",
+                                 "s3.delete"])
+        self.assertEqual(w.calls[0][1], (("IfNoneMatch", "*"),))
+        self.assertEqual(w.rotated(), [MAP["viewer"]["secretId"], MAP["admin"]["secretId"]])
+        eid = EVENT["id"]
+        for event, held in seen:
+            self.assertEqual(event, {"action": "rotate", "secret": event["secret"], "runId": f"backstop-{eid}", "signOut": True})
+            self.assertEqual((held["owner"], held["runId"]), (f"backstop:{eid}", f"backstop-{eid}"))
+        self.assertNotIn(LOCK_SPEC["key"], w.s3.objects)  # released
+
+    def test_a_held_lease_skips_and_writes_nothing(self):
+        held = {"owner": "ci:9", "runId": "run-9", "acquiredAt": fmt(NOW - 60), "expiresAt": fmt(NOW + 600)}
+        w = BackstopWorld(lease_obj=held)
+        before = w.s3.objects[LOCK_SPEC["key"]]
+        with self.assertLogs(broker.LOG, level="INFO") as logs:
+            out = w.run()
+        self.assertEqual(out, {"ok": False, "skipped": "lease-held"})
+        self.assertEqual([c for c in w.calls if not c[0].startswith("s3.")], [])
+        self.assertNotIn("s3.delete", [c[0] for c in w.calls])
+        self.assertEqual(w.s3.objects[LOCK_SPEC["key"]], before)
+        self.assertTrue(any("backstop skipped" in r and "ci:9" in r for r in logs.output), logs.output)
+
+    def test_the_backstop_never_waits_for_the_lease(self):
+        # A held lease must be a skip at once: a backstop that waited could sit inside the 30 s Lambda timeout, or (with
+        # a frozen clock) forever. Pin the wait the backstop asks for, so a waiting backstop fails here, not by hanging.
+        asked = []
+        real = broker.HarnessLock.acquire
+        def spy(lock, wait_seconds):
+            asked.append(wait_seconds)
+            if wait_seconds:
+                raise AssertionError(f"the backstop asked to wait {wait_seconds} s for the lease")
+            return real(lock, wait_seconds)
+        broker.HarnessLock.acquire = spy
+        try:
+            held = {"owner": "ci:9", "runId": "run-9", "acquiredAt": fmt(NOW - 60), "expiresAt": fmt(NOW + 600)}
+            self.assertEqual(BackstopWorld(lease_obj=held).run(), {"ok": False, "skipped": "lease-held"})
+        finally:
+            broker.HarnessLock.acquire = real
+        self.assertEqual(asked, [0])
+
+    def test_a_lease_inside_the_skew_window_counts_as_held(self):
+        skew = LOCK_SPEC["clockSkewSeconds"]
+        held = {"owner": "ci:9", "runId": "run-9", "acquiredAt": fmt(NOW - 900), "expiresAt": fmt(NOW)}
+        inside = BackstopWorld(lease_obj=held, now=NOW + skew - 1)
+        self.assertEqual(inside.run(), {"ok": False, "skipped": "lease-held"})
+        self.assertEqual(inside.rotated(), [])
+        after = BackstopWorld(lease_obj=held, now=NOW + skew)
+        self.assertEqual(after.run(), {"ok": True, "rotated": ["viewer", "admin"]})  # an expired lease is taken over
+
+    def test_never_rotates_outside_viewer_and_admin(self):
+        w = BackstopWorld(secret_map=BACKSTOP_MAP)
+        out = w.run({**EVENT, "detail": {"secret": "demo", "secrets": ["demo"]}})
+        self.assertEqual(out, {"ok": True, "rotated": ["viewer", "admin"]})
+        self.assertNotIn(DEMO_SECRET, [c[1] for c in w.calls if len(c) > 1])
+        self.assertEqual(w.secrets.current(DEMO_SECRET)["password"], "demo-Aa1!-keep")
+
+    def test_a_failed_rotation_tries_the_other_releases_and_raises(self):
+        w = BackstopWorld()
+        seeded = []
+        class OnceFail(FakeCognito):
+            def admin_set_user_password(self, UserPoolId, Username, Password, Permanent):
+                super().admin_set_user_password(UserPoolId, Username, Password, Permanent)
+                if Username == MAP["viewer"]["username"]:
+                    seeded.append(Password)
+                    raise AwsError("InternalErrorException", f"could not set {Password}")
+        w.cognito = OnceFail(w.calls)
+        with self.assertLogs(broker.LOG, level="DEBUG") as logs:
+            with self.assertRaises(broker.BackstopFailed) as cm:
+                w.run()
+        self.assertEqual(w.rotated(), [MAP["admin"]["secretId"]])  # admin still rotated
+        self.assertNotIn(LOCK_SPEC["key"], w.s3.objects)  # released
+        self.assertIn("viewer=write-failed", str(cm.exception))
+        for text in (str(cm.exception), repr(cm.exception), *logs.output):
+            self.assertNotIn(seeded[0], text)
+
+    def test_a_lost_lease_stops_before_the_next_rotation(self):
+        w = BackstopWorld()
+        real = w.secrets.update_secret_version_stage
+        def after_viewer(**kw):  # once viewer is done: someone else takes the lease, and our clock passes ttl - skew
+            out = real(**kw)
+            w.s3.objects[LOCK_SPEC["key"]] = json.dumps({"owner": "ci:7", "runId": "run-7", "acquiredAt": fmt(NOW),
+                                                         "expiresAt": fmt(NOW + 900)}).encode()
+            w.s3.etags[LOCK_SPEC["key"]] = '"other"'
+            w.now[0] = NOW + LOCK_SPEC["ttlSeconds"] - LOCK_SPEC["clockSkewSeconds"]
+            return out
+        w.secrets.update_secret_version_stage = after_viewer
+        with self.assertRaises(broker.BackstopFailed) as cm:
+            w.run()
+        self.assertEqual(w.rotated(), [MAP["viewer"]["secretId"]])  # admin not attempted
+        self.assertIn("admin=lease-lost", str(cm.exception))
+        self.assertEqual(json.loads(w.s3.objects[LOCK_SPEC["key"]])["owner"], "ci:7")  # the other holder's lease stays
+
+    def test_a_scheduled_event_without_a_usable_id_is_refused_loudly(self):
+        for ev in ({**EVENT, "id": ""}, {k: v for k, v in EVENT.items() if k != "id"}, {**EVENT, "id": "a&b"}):
+            w = BackstopWorld()
+            with self.assertRaises(broker.BackstopFailed):
+                w.run(ev)
+            self.assertEqual(w.calls, [])
+
+    def test_lambda_handler_dispatch(self):
+        got = []
+        real_b, real_h = broker.backstop, broker.handle
+        broker.backstop = lambda ev, **kw: got.append(("backstop", ev)) or {"ok": True}
+        broker.handle = lambda ev, **kw: got.append(("handle", ev)) or {"ok": True}
+        saved = getattr(sys.modules["boto3"], "client", None), getattr(sys.modules["botocore.config"], "Config", None)
+        sys.modules["boto3"].client = lambda *a, **k: object()
+        sys.modules["botocore.config"].Config = lambda **k: None
+        env = {"QA_BROKER_USER_POOL_ID": POOL, "QA_BROKER_LOCK_BUCKET": "b", "QA_BROKER_SECRET_MAP": json.dumps(MAP),
+               "QA_BROKER_HANDOFF_BUCKET": "h"}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            rot = {"action": "rotate", "secret": "viewer", "runId": "r", "signOut": False}
+            broker.lambda_handler(EVENT, None)
+            broker.lambda_handler(rot, None)
+            broker.lambda_handler({"source": "aws.events"}, None)
+            broker.lambda_handler({"detail-type": "Scheduled Event"}, None)
+        finally:
+            broker.backstop, broker.handle = real_b, real_h
+            sys.modules["boto3"].client, sys.modules["botocore.config"].Config = saved
+            for k, v in old.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertEqual([k for k, _ in got], ["backstop", "handle", "handle", "handle"])
+        self.assertEqual(got[1][1], rot)
+        w = World()  # a half-shaped scheduled event is not a rotate request either
+        out = broker.handle({"source": "aws.events"}, s3=w.s3, secrets=w.secrets, cognito=w.cognito, config=w.config)
+        self.assertEqual(out, {"ok": False, "error": "bad-request"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,11 +2,12 @@
 
 The rules are in qa_reset_broker_spec.json, next to this file; read them there. In short, the broker:
 - rotates a login only while the caller holds the UI harness lease (harness_lock_spec.json);
-- maps the request's secret name to a username fixed at deploy time;
+- maps the request's secret name to a username fixed at deploy time, and never touches a protected secret (demo@'s);
+- on a daily EventBridge Scheduled Event, takes the lease itself and rotates viewer and admin (`backstop()`, item 8);
 - writes in an order that leaves AWSCURRENT on the old pair if a step fails;
 - never lets the password reach a response, a log record, an exception or a trace.
 
-`handle()` is the pure part (clients injected); `lambda_handler()` wires boto3 for AWS Lambda; `call_rotate()` is what
+`handle()` and `backstop()` are the pure parts (clients injected); `lambda_handler()` wires boto3 for AWS Lambda; `call_rotate()` is what
 callers (qa_agent.py, harness_lock_cli.py) use.
 """
 import json
@@ -17,7 +18,7 @@ import secrets as _secrets
 import time
 
 import handoff_store
-from harness_lock import parse, valid_lease, SPEC as LOCK_SPEC
+from harness_lock import HarnessLock, LockBusy, parse, valid_lease, SPEC as LOCK_SPEC
 
 SPEC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "qa_reset_broker_spec.json"),
                       encoding="utf-8"))
@@ -26,6 +27,22 @@ POLICY = SPEC["passwordPolicy"]
 LOG = logging.getLogger("qa_reset_broker")
 HANDOFF = SPEC["handoff"]
 HANDOFF_KEY = handoff_store.KEY
+PROTECTED = frozenset(SPEC["protectedSecretIds"])
+BACKSTOP = SPEC["backstop"]
+_EVENT_ID = re.compile(BACKSTOP["eventIdPattern"])
+_SECRET_ARN = re.compile(r"^arn:[^:]+:secretsmanager:[^:]*:[^:]*:secret:(?P<name>.+)-[A-Za-z0-9]{6}$")
+
+
+def is_protected(secret_id) -> bool:
+    """True when secret_id names a protected secret: the name itself, or a full ARN whose name is one (an ARN ends in
+    '-' + 6 random characters). A plain name is compared whole: 'login-creds-viewer' is not demo@'s."""
+    sid = str(secret_id)
+    m = _SECRET_ARN.fullmatch(sid)
+    return (m.group("name") if m else sid) in PROTECTED
+
+
+class BackstopFailed(Exception):
+    """The scheduled backstop did not rotate both logins. Carries names and error codes only, never a password."""
 
 
 class BrokerUnavailable(Exception):
@@ -116,12 +133,13 @@ def handle(event, *, s3, secrets, cognito, config: Config, clock=time.time, rng=
     if not entry:
         return _refuse("unknown-secret")
     secret_id, username = entry["secretId"], entry["username"]
+    # check 3: never a protected secret (demo@'s), whatever the deploy map says
+    if is_protected(secret_id) or secret_id in HANDOFF["neverServe"]:
+        return _refuse("forbidden-secret", name)
     if action == "handoff":
-        if secret_id in HANDOFF["neverServe"]:
-            return _refuse("forbidden-secret", name)
         return _handoff(name, secret_id, run_id, s3=s3, secrets=secrets, config=config)
 
-    # check 3: the password meets the policy, before anything is written
+    # check 4: the password meets the policy, before anything is written
     password = generate_password(rng)
     if not policy_ok(password):
         return _refuse("policy")
@@ -183,12 +201,60 @@ def _release(key: str, run_id: str, *, s3, config: Config) -> dict:
     return out
 
 
+def is_scheduled(event) -> bool:
+    return isinstance(event, dict) and event.get("source") == "aws.events" and event.get("detail-type") == "Scheduled Event"
+
+
+def _never_wait(_seconds):
+    """The backstop's sleep: it never waits for the lease (waitSeconds 0, a 30 s Lambda). If a change ever makes it wait,
+    fail at once instead of sitting in a poll loop."""
+    raise BackstopFailed("the backstop must not wait for the lease")
+
+
+def backstop(event, *, s3, secrets, cognito, config: Config, clock=time.time, rng=None) -> dict:
+    """Item 8: the daily rotation. Takes the UI harness lease itself (never waits), rotates the spec's logins with the
+    unchanged handle(), releases. A held lease is a skip, not an error. Rules: qa_reset_broker_spec.json "backstop"."""
+    eid = event.get("id") if isinstance(event, dict) else None
+    if not isinstance(eid, str) or not _EVENT_ID.fullmatch(eid):
+        raise BackstopFailed("bad-event: no usable id")
+    owner = BACKSTOP["owner"].replace("<event id>", eid)
+    run_id = BACKSTOP["runId"].replace("<event id>", eid)
+    lock = HarnessLock(s3, config.bucket, owner, run_id, clock=clock, sleep=_never_wait)
+    try:
+        lock.acquire(BACKSTOP["waitSeconds"])
+    except LockBusy as e:
+        LOG.info("backstop skipped: %s", e)
+        return {"ok": False, "skipped": "lease-held"}
+    results = {}
+    try:
+        for name in BACKSTOP["secrets"]:
+            if lock.is_lost():
+                results[name] = "lease-lost"
+                continue
+            out = handle({"action": "rotate", "secret": name, "runId": run_id, "signOut": BACKSTOP["signOut"]},
+                         s3=s3, secrets=secrets, cognito=cognito, config=config, clock=clock, rng=rng)
+            results[name] = "ok" if out.get("ok") else str(out.get("error"))
+    finally:
+        released = lock.release()
+    if not released:
+        results["release"] = "not-ours"
+    failed = {k: v for k, v in results.items() if v != "ok"}
+    if failed:
+        raise BackstopFailed(" ".join(f"{k}={v}" for k, v in failed.items()))
+    LOG.info("backstop rotated %s (run %s)", ",".join(BACKSTOP["secrets"]), run_id)
+    return {"ok": True, "rotated": list(BACKSTOP["secrets"])}
+
+
 def lambda_handler(event, context):
-    """AWS Lambda entry point (handler: qa_reset_broker.lambda_handler)."""
+    """AWS Lambda entry point (handler: qa_reset_broker.lambda_handler). A Scheduled Event goes to backstop();
+    everything else is a request for handle()."""
     import boto3
     from botocore.config import Config as BotoConfig
     # SigV4, so a presigned handoff URL carries X-Amz-Expires (<= 300 s); botocore's default S3 presign is SigV2.
     s3 = boto3.client("s3", config=BotoConfig(signature_version="s3v4", s3={"addressing_style": "virtual"}))
+    if is_scheduled(event):
+        return backstop(event, s3=s3, secrets=boto3.client("secretsmanager"), cognito=boto3.client("cognito-idp"),
+                        config=Config.from_env(), clock=time.time)
     return handle(event, s3=s3, secrets=boto3.client("secretsmanager"),
                   cognito=boto3.client("cognito-idp"), config=Config.from_env(), clock=time.time)
 
