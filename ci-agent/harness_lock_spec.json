@@ -12,7 +12,7 @@
     "expiresAt"
   ],
   "fieldRules": {
-    "owner": "who holds it: 'ci:<GITHUB_RUN_ID>', 'ops-console:<batch id>' or 'manual'",
+    "owner": "who holds it: 'ci:<GITHUB_RUN_ID>', 'ops-console:<batch id>', 'manual', or 'backstop:<EventBridge event id>' (the broker's scheduled rotation)",
     "runId": "the holder's run or session id; the reset broker checks it",
     "acquiredAt": "UTC, timeFormat; set at acquire or takeover, never changed by a renewal",
     "expiresAt": "UTC, timeFormat; the only expiry. S3 never deletes the object for us (lifecycle rules work in days)"

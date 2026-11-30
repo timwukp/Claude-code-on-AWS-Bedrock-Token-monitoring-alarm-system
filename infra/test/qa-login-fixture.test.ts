@@ -40,7 +40,10 @@ describe('qa-login-fixture (B4)', () => {
 
   it('nobody may invoke it by default: no resource policy until the owner names principals', () => {
     expect(cfg.qaBroker!.fixtureInvokers ?? []).toEqual([]);
-    t.resourceCountIs('AWS::Lambda::Permission', 0);
+    // item 8: the broker has its own EventBridge permission; none may name the fixture function
+    const onFixture = (Object.values(t.findResources('AWS::Lambda::Permission')) as any[])
+      .filter((p) => JSON.stringify(p.Properties.FunctionName).includes('Fixture'));
+    expect(onFixture).toHaveLength(0);
   });
 
   const build = (extra: any) => {
@@ -53,7 +56,8 @@ describe('qa-login-fixture (B4)', () => {
   it('names exactly the configured principals, and refuses a wildcard', () => {
     const principal = `arn:aws:iam::${cfg.account}:role/OwnerEvalOperator`;
     const t2 = Template.fromStack(build({ fixtureInvokers: [principal] })());
-    const perms = Object.values(t2.findResources('AWS::Lambda::Permission')) as any[];
+    const perms = (Object.values(t2.findResources('AWS::Lambda::Permission')) as any[])
+      .filter((p) => p.Properties.Principal !== 'events.amazonaws.com'); // item 8: the broker's backstop rule
     expect(perms).toHaveLength(1);
     expect(perms[0].Properties).toMatchObject({ Action: 'lambda:InvokeFunction', Principal: principal });
     expect(JSON.stringify(perms[0].Properties.FunctionName)).toMatch(/Fixture/);

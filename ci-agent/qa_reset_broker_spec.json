@@ -1,6 +1,6 @@
 {
   "spec": "qa-reset-broker",
-  "version": 2,
+  "version": 3,
   "purpose": "Per-run QA passwords. A small Lambda resets the two QA logins of the shared dev app, and only while the caller holds the UI harness lease (harness_lock_spec.json). Callers get lambda:InvokeFunction on it and nothing else; the broker alone holds the Cognito and Secrets Manager grants.",
   "request": {
     "action": "rotate",
@@ -17,9 +17,14 @@
       }
     }
   },
+  "protectedSecretIds": [
+    "token-monitor-demo/login-creds"
+  ],
+  "protectedWhy": "The shared demo admin login people sign in with. The broker never rotates or serves it, whatever the map says: rotate and handoff refuse it (forbidden-secret), the backstop never names it, and CDK synth refuses a login whose secretName is one of these, a wildcard or an ARN, and a neverServe list that misses one (item 8 / C5).",
   "checkOrder": [
     "lease: the lock object is a valid lease, its runId equals the request's runId, and now < expiresAt",
     "secret: request.secret is a key of the secret map",
+    "protected: the map's secretId is not in protectedSecretIds (a name, or an ARN whose name is one)",
     "policy: the generated password meets passwordPolicy (checked before any write)"
   ],
   "writeOrder": [
@@ -105,5 +110,28 @@
       }
     },
     "store": "handoff_store.py, shared with qa_login_fixture.py"
+  },
+  "backstop": {
+    "why": "Item 8: per-run rotation is the primary control; a run that dies before its after-run rotate leaves a live password. A daily scheduled rotation bounds that to 24 h (48 h if one night is skipped).",
+    "trigger": "EventBridge Scheduled Event (source aws.events, detail-type 'Scheduled Event') from the rule qa-login-reset-backstop, no input; its 'id' names the run",
+    "schedule": "cron(30 18 * * ? *)",
+    "scheduleWhy": "18:30 UTC = 02:30 Asia/Taipei, outside working hours, when a QA run holding the lease is least likely",
+    "owner": "backstop:<event id>",
+    "runId": "backstop-<event id>",
+    "eventIdPattern": "^[A-Za-z0-9-]{1,64}$",
+    "waitSeconds": 0,
+    "lease": "acquire per harness_lock_spec.json (IfNoneMatch '*'; take over an expired lease with IfMatch); release with IfMatch on our ETag",
+    "secrets": [
+      "viewer",
+      "admin"
+    ],
+    "secretsWhy": "fixed here, never read from the event or from the map's keys",
+    "signOut": true,
+    "each": "the unchanged rotate check and write order (handle()), with the backstop's runId; before each, stop if the lease is lost (checkBeforeEachStep)",
+    "onBusy": "the lease is held (now < expiresAt + clockSkewSeconds): skip, log 'backstop skipped: held by ...', write nothing, return {ok: false, skipped: 'lease-held'} without an error",
+    "onFailure": "a rotation refused or failed, a lost lease, or a release that is not ours: try the other login, release, then raise BackstopFailed('<name>=<error> ...'), names and codes only",
+    "onSuccess": "log 'backstop rotated viewer,admin (run <runId>)' and return {ok: true, rotated: [...]}",
+    "retries": "0 on the rule target and on async invoke: a failure alarms once, it doesn't rotate three times",
+    "alarms": "BackstopErrors (the function's Errors >= 1 in a day) and BackstopStale (no 'backstop rotated' log line in 3 days, missing data breaching), to the env's bedrock-security-alerts topic"
   }
 }
