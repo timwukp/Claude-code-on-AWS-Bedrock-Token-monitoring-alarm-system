@@ -6,6 +6,14 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Fixed — a fetch wrapper's `.apply(` is not a write control (item 17e, qa-audit-method-call-strip)
+- **UI QA run 46357338943 went red on a false read-only violation.** The viewer's script wrapped `fetch` with
+  `of.apply(this,arguments)` and clicked the read-only "Estimate" button. `audit_actions` read "apply" as a write word.
+  The script's own log shows one `GET /dev/v1/roi/estimate`.
+- **`audit_actions` now removes a dotted `.apply(` / `.call(` / `.bind(` before the write-word match**, the same strip
+  as the Ops Console's. `#apply`, `[aria-label=Apply]`, an Apply button, `button.apply` and a bare `apply(` still
+  count. (PR #152)
+
 ### Docs — QA_ROTATION=manual is not a kill switch for a broker outage (qa-rotation-manual-wording)
 - **Four places now say what manual does since B4:** `qa_agent.py`'s comment and its manual-run report note,
   `ui-qa-agent.yml`'s comment, and the broker spec's `killSwitch`. Manual skips only the broker's rotations. Every pass

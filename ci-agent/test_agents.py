@@ -144,6 +144,29 @@ class ReadOnlyAuditTest(unittest.TestCase):
         self.assertEqual(audit_actions(ADMIN_LOGIN + [browser("evaluate", script=signin)], strict=True)["readonly"],
                          "violated")  # the admin pass may not run scripts at all
 
+    # Item 17e: run 46357338943's viewer evaluate #54 (05:10:38Z), verbatim as QA extracted it. A false violation:
+    # ".click(" plus "apply" from `of.apply(this,arguments)`; its own fetch log shows one GET /dev/v1/roi/estimate.
+    EVALUATE_54 = ("(async()=>{window.__m=[];const of=window.fetch;window.fetch=function(u,o){window.__m.push((o&&o.method||'GET')"
+                   "+' '+(u.url||u));return of.apply(this,arguments)};const b=[...document.querySelectorAll('button')].find(b=>"
+                   "b.textContent.trim()==='Estimate');if(!b)return 'nobtn';b.scrollIntoView();b.click();await new Promise(r=>"
+                   "setTimeout(r,4000));const t=document.body.innerText;const i=t.indexOf('Budget a new project');return "
+                   "JSON.stringify({m:window.__m,t:t.slice(i,i+1500),bad:window.__bad})})()")
+
+    def test_a_fetch_wrapper_calling_apply_next_to_a_read_only_click_is_not_a_write(self):
+        self.assertEqual(len(self.EVALUATE_54), 495)  # QA: "495 chars"
+        a = audit_actions([browser("navigate", url="u"), browser("evaluate", script=self.EVALUATE_54)], strict=False)
+        self.assertEqual((a["readonly"], a["violations"]), ("ok", []))
+
+    def test_the_method_call_strip_keeps_every_real_apply_or_write_click(self):
+        # The strip removes only a dotted call `.apply(` / `.call(` / `.bind(`; these must still be violations.
+        for script in ("document.querySelector('#apply').click()",
+                       "document.querySelector('[aria-label=Apply]').click()",
+                       "handler.call(this); document.querySelector('#delete').click()",
+                       "orig.apply(this, arguments); [...document.querySelectorAll('button')].find(b => b.textContent === 'Apply').click()",
+                       "apply(); document.querySelector('button').click()",
+                       "document.querySelector('button.apply').click()"):  # a class: `.apply` with no call
+            self.assertEqual(audit_actions([browser("evaluate", script=script)], strict=False)["readonly"], "violated", script)
+
     def test_reading_and_uploading_artifacts_is_not_a_violation(self):
         calls = [browser("navigate", url="u"),
                  browser("evaluate", script="document.querySelector('main').innerText"),
