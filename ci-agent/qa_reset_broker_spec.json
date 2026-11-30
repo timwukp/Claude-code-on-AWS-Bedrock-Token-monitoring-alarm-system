@@ -67,7 +67,7 @@
   ],
   "forbidden": "The password never appears in a response, a log record, an exception's str or repr, or a trace. Errors carry only the step name and the AWS error code.",
   "singleUse": "Since B4 the agent no longer sees the password: the handoff script fills the form from a presigned URL. Rotation before and after every run still bounds any copy from older runs.",
-  "killSwitch": "QA_ROTATION=manual makes qa_agent.py skip the broker; the owner must then rotate by hand after each run. The default is QA_ROTATION=broker.",
+  "killSwitch": "QA_ROTATION=manual makes qa_agent.py skip the broker's rotations; the owner must then rotate by hand after each run. Since B4 it is not a kill switch for a broker outage: every pass signs in through the broker's handoff, so with the broker down no pass can sign in. The default is QA_ROTATION=broker.",
   "actions": [
     "rotate",
     "handoff",

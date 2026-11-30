@@ -164,7 +164,8 @@ jobs:
       # One signed-in run at a time, and passwords that die with the run (feature-53). The lease (an S3 object,
       # ci-agent/harness_lock_spec.json) is taken before the deploy and held through rotate-after by a renewer the
       # take step starts; QA_SESSION_ID is its runId, which the reset broker checks. QA_ROTATION=manual (a repo
-      # variable) is the kill switch for a broker outage: the broker is skipped and the owner rotates by hand.
+      # variable) skips only the broker's rotations, and the owner rotates by hand. It is not a kill switch for a broker
+      # outage: since B4 the sign-in itself needs the broker's handoff.
       # InvokeHarness's runtimeSessionId must be 33-100 characters of [a-zA-Z0-9-_] (ci-agent/fixtures/invoke_harness_shape.json);
       # qa-ci-<run>-<attempt> was 19 and botocore refused it (live window, run 46251365307). This is 48 with an 11-digit run id, 38 at the least.
       QA_SESSION_ID: qa-ci-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}-ui-harness-lease

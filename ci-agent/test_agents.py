@@ -688,6 +688,11 @@ class MainRotationTest(MainTwoPassTest):
         self.assertFalse(any(e[0] == "rotate" for e in fake.events))
         self.assertEqual(report["rotation"], "manual")
         self.assertIn("rotate the QA passwords by hand", report["note"])
+        # Since B4 manual skips only the rotations: the passes still signed in through the broker's handoff.
+        self.assertIn("rotations were skipped", report["note"])
+        self.assertIn("handoff was not", report["note"])
+        self.assertNotIn("reset broker was skipped", report["note"])
+        self.assertEqual(len(fake.handoff.issued), 2)  # one handoff per pass, rotation or not
         self.assertEqual(len(fake.invocations), 2)
 
     def test_an_unknown_rotation_mode_refuses(self):
