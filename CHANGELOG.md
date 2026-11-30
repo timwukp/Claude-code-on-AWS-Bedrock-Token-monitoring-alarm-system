@@ -6,6 +6,12 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Docs — QA_ROTATION=manual is not a kill switch for a broker outage (qa-rotation-manual-wording)
+- **Four places now say what manual does since B4:** `qa_agent.py`'s comment and its manual-run report note,
+  `ui-qa-agent.yml`'s comment, and the broker spec's `killSwitch`. Manual skips only the broker's rotations. Every pass
+  still signs in through the broker's handoff, so with the broker down no pass can sign in either way. A test pins the
+  note. (PR #150)
+
 ### Security — demo@'s secret is out of the broker's reach, and a daily backstop rotates the QA logins (item 8, qa-broker-backstop)
 - **C5:** CDK synth refuses a QA login whose secret is protected (the shared demo admin's
   `token-monitor-demo/login-creds`), given as a name, an ARN or a wildcard. It also refuses a broker spec whose

@@ -72,7 +72,9 @@ DEFAULT_SECRET = os.environ.get("QA_VIEWER_SECRET", "token-monitor-demo/login-cr
 DEFAULT_ADMIN_SECRET = os.environ.get("QA_ADMIN_SECRET", "token-monitor-demo/login-creds-qa-admin")  # admin: read-only pass; CI-only
 DEFAULT_ADMIN_PAGES = os.environ.get("QA_ADMIN_PAGES", "settings")  # relative to --url, comma-separated
 # Per-run passwords (feature-53): the reset broker rotates both logins inside the lease, before and after the passes.
-# QA_ROTATION=manual is the kill switch for a broker outage; the owner then rotates by hand after each run.
+# QA_ROTATION=manual skips only the broker's rotations (the owner then rotates by hand after each run). Since B4 v3 it
+# is NOT a kill switch for a broker outage: the sign-in still needs the broker's handoff, so with the broker down no
+# pass can sign in either way.
 DEFAULT_ROTATION = "broker"
 DEFAULT_BROKER_FUNCTION = "qa-login-reset"
 
@@ -1024,8 +1026,8 @@ def run_stage(args, session_id: str, admin_pages: list, lock, rotation: str = DE
         report["skipped_passes"] = skipped
     report["rotation"] = rotation
     if rotation == "manual":
-        report["note"] = "; ".join(x for x in (report.get("note"), "QA_ROTATION=manual: the reset broker was skipped, "
-                                                "so rotate the QA passwords by hand after this run") if x)
+        report["note"] = "; ".join(x for x in (report.get("note"), "QA_ROTATION=manual: the broker's rotations were skipped (its sign-in "
+                                                "handoff was not), so rotate the QA passwords by hand after this run") if x)
     if hold_problem:
         report["overall"] = "UNKNOWN"
         report["note"] = "; ".join(x for x in (report.get("note"), hold_problem, f"skipped: {', '.join(skipped)}") if x)
