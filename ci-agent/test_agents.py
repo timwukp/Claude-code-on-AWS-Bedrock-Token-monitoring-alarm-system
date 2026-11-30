@@ -364,6 +364,15 @@ class MainTwoPassTest(unittest.TestCase):
         with open(gho) as g, open(out) as r:
             return fake, json.load(r), dict(line.split("=", 1) for line in g.read().split())
 
+    def test_the_leak_probe_reaches_both_prompts_only_when_the_workflow_sets_it(self):
+        # The dispatch input becomes QA_LEAK_PROBE=1 (ui-qa-agent.yml); run_stage must read it for BOTH passes, and
+        # nothing else (unset, "", "true", "0") may switch it on.
+        for value, on in (("1", True), (None, False), ("", False), ("true", False), ("0", False)):
+            fake, _, _ = self.run_main(ADMIN_READ, env={"QA_LEAK_PROBE": value})
+            prompts = [i["messages"][0]["content"][0]["text"] for i in fake.invocations]
+            self.assertEqual(len(prompts), 2, value)
+            self.assertEqual(["signin_read_has_value" in t for t in prompts], [on, on], value)
+
     def test_two_sessions_two_personas_and_prior_findings_go_back_to_their_pass(self):
         fake, report, flags = self.run_main(ADMIN_READ)
         viewer, admin = fake.invocations
@@ -1752,6 +1761,16 @@ class WorkflowLeaseTest(unittest.TestCase):
         text = open(self.WF, encoding="utf-8").read()
         block = text[text.index("name: Take the UI harness lease"):text.index("name: Deploy frontend for this branch")]
         self.assertNotIn("continue-on-error", block)
+
+    def test_the_leak_probe_is_a_dispatch_input_off_by_default(self):
+        # B4 v3 live check: one deliberate read of the sign-in page, only when asked for.
+        text = open(self.WF, encoding="utf-8").read()
+        block = text[text.index("  workflow_dispatch:"):text.index("\n\n", text.index("  workflow_dispatch:"))]
+        self.assertRegex(block, r"leak_probe:\n\s+description: .+\n\s+required: false\n\s+type: boolean\n\s+default: false")
+        st = workflow_steps(self.WF, "qa")
+        qa = [x for x in st if x["name"] == "Run UI QA Agent"][0]
+        self.assertIn("QA_LEAK_PROBE", text[text.index("name: Run UI QA Agent"):text.index("name: Run UI QA Agent") + 900])
+        self.assertIn("github.event.inputs.leak_probe == 'true' && '1' || ''", text)
 
     def test_a_new_push_never_cancels_a_running_qa_job(self):
         # feature-53 hold: a cancelled job can't run its release step's checks in time, and a harness invocation

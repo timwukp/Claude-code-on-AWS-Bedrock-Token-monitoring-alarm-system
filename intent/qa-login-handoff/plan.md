@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-29, relayed verbatim by the commander, the owner's team lead: "采用推荐方案", "agree all , pls do", "选 B")
 - **Accepted-for:** 149083c2e0eb72ce9e3c4ce6e7457342a1dc2cbe
-- **Status:** accepted
+- **Status:** shipped
 
 ## Files changed
 1. `ci-agent/qa_login_handoff_spec.json`, `ci-agent/login_handoff.py`, `ci-agent/test_login_handoff.py` (new)

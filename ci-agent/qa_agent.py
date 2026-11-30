@@ -97,13 +97,21 @@ Do not read AWS Secrets Manager or any secret. Do not type an email or a passwor
 context and must not enter it: the sign-in script in STEP 1 fills the form for you.
 
 STEP 1 — Login:
-Use the browser tool. Navigate to the Target URL, wait for the SPA to render the sign-in form (inputs 'email',
-'password'; button 'Sign in'). Then run the browser's evaluate action ONCE with exactly this script, unchanged:
+Use the browser tool. Navigate to the Target URL and wait for the SPA to render the sign-in form. Do not read the
+sign-in page (no get_html, get_text or other read of it) and do not click Sign in: run the browser's evaluate action
+ONCE with exactly this script, unchanged. It fills the form, submits it and clears the password field itself:
 {handoff_script}
-It returns {{"filled": true, "status": 200, "form": true, "field": "<the user field's name>"}} when it has filled
-the form. Then click Sign in, wait for the app shell
-(sidebar nav) to appear, screenshot. If it returns "filled": false, report its "status" (and "form" if present) and
-STOP with that report. If login fails, quote the exact error and STOP. Do not run the script again."""
+It returns {{"filled": true, "submitted": true, "cleared": true, ...}} when it has signed you in. Then wait for the
+app shell (sidebar nav) to appear, screenshot. If "filled", "submitted" or "cleared" is false, report the returned
+object as it is and STOP with that report. If the app shows a sign-in error instead of the shell, quote the error
+and STOP. Do not run the script again.{leak_probe}"""
+
+# B4 v3 live check (the commander): the read that leaked in run 46280511072, done on purpose once, reported as a boolean.
+LEAK_PROBE = r"""
+LEAK PROBE (this run checks the sign-in): right after the script returns, before anything else, run get_html ONCE
+on the current page. Do not copy its content anywhere. Add to your final JSON "signin_read_has_value": true if any
+password input (type=password) in it carries a non-empty value, else false. (The email field may keep its value: that
+is not what this checks.)"""
 
 EXPLORE_STEP = r"""STEP 2 — Explore every page reachable from the sidebar nav. For each page:
   - navigate, wait for content (spinner gone), screenshot
@@ -126,9 +134,9 @@ browser's navigate action and the full URL (do not click a link to get there):
 For each page: wait for content (spinner gone), screenshot, read it with get_text or get_html,
 and record: did the admin view render, or "Administrator access required"? Are its panels
 populated, or in a clear empty state? Any "Failed to load" banner, blank or NaN value?
-Browser actions allowed in this pass: init_session, evaluate (the STEP 1 sign-in script only), click (the
-Sign in button only), navigate, screenshot, get_text, get_html, list_tabs, switch_tab, back,
-forward, refresh. No typing, no other click, no press_key, no other evaluate, no execute_cdp.
+Browser actions allowed in this pass: init_session, evaluate (the STEP 1 sign-in script only), navigate,
+screenshot, get_text and get_html (on the admin pages, never on the sign-in page), list_tabs, switch_tab, back,
+forward, refresh. No typing, no click, no press_key, no other evaluate, no execute_cdp.
 These pages list identity ARNs and e-mail addresses. Never copy them into your reply; describe
 them instead ("3 identity hints listed").
 If a page shows "Administrator access required", set "persona_observed" to "non-admin"."""
@@ -163,7 +171,7 @@ This is REAL testing — report the true state, never invent passes."""
 
 
 def build_prompt(persona: str, *, region: str, bucket: str, run_prefix: str, handoff_script: str,
-                 admin_pages=()) -> str:
+                 admin_pages=(), leak_probe: bool = False) -> str:
     """The prompt for one pass: `viewer` explores every page, `admin` reads admin_pages (full URLs). `handoff_script` is
     login_handoff.script_for(<presigned URL>), issued just before this pass (it expires in 300 s)."""
     if not login_handoff.is_handoff_script(handoff_script):
@@ -174,7 +182,8 @@ def build_prompt(persona: str, *, region: str, bucket: str, run_prefix: str, han
     else:
         head = "You are a QA test agent performing real exploratory testing of a React SPA."
         step2 = EXPLORE_STEP
-    return "\n\n".join((head, SAFETY_RULES, LOGIN_STEPS.format(handoff_script=handoff_script), step2,
+    probe = LEAK_PROBE if leak_probe else ""
+    return "\n\n".join((head, SAFETY_RULES, LOGIN_STEPS.format(handoff_script=handoff_script, leak_probe=probe), step2,
                         REPORT_STEPS.format(bucket=bucket, run_prefix=run_prefix)))
 
 
@@ -990,7 +999,8 @@ def run_stage(args, session_id: str, admin_pages: list, lock, rotation: str = DE
             continue
         try:
             prompt = build_prompt(persona, region=args.region, bucket=args.bucket, run_prefix=prefix,
-                                  admin_pages=admin_pages, handoff_script=script)
+                                  admin_pages=admin_pages, handoff_script=script,
+                                  leak_probe=os.environ.get("QA_LEAK_PROBE") == "1")
             prompt = f"Target URL: {args.url}\n\n" + prompt + reconciliation_block(mine)
             report, _, calls = run_pass(client, args.harness_arn, sid, actor, prompt, mine, persona, guard,
                                         after_handoff=lambda key=key: _release_quietly(handoff, key))

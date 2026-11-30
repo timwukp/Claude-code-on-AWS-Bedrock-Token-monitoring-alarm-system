@@ -1,17 +1,19 @@
 {
   "spec": "qa-login-handoff",
-  "version": 2,
+  "version": 3,
   "why": "Keep the QA login password out of the UITestAgentHarness model context (B4, option 2 of the password-exposure proposal). The agent gets a presigned URL inside this fixed script; the script fills the sign-in form from it and returns only a literal object.",
   "placeholder": "__HANDOFF_URL__",
-  "template": "(async () => { const r = await fetch(\"__HANDOFF_URL__\"); if (!r.ok) return {filled: false, status: r.status}; const c = await r.json(); const set = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, \"value\").set.call(el, v); el.dispatchEvent(new Event(\"input\", {bubbles: true})); }; const pick = (ss) => { for (const s of ss) { const el = document.querySelector(s); if (el) return el; } return null; }; const u = pick([\"input[name='email']\", \"input[name='username']\", \"input[type='email']\"]), p = pick([\"input[name='password']\", \"input[type='password']\"]); if (!u || !p) return {filled: false, status: r.status, form: false}; set(u, c.email); set(p, c.password); return {filled: true, status: r.status, form: true, field: u.name || u.type}; })()",
-  "templateSha256": "2208c42f2188835629f04debe06252854754bc4f63edfd02130b8bb688c444d2",
+  "template": "(async () => { const r = await fetch(\"__HANDOFF_URL__\"); if (!r.ok) return {filled: false, status: r.status}; const c = await r.json(); const set = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, \"value\").set.call(el, v); el.dispatchEvent(new Event(\"input\", {bubbles: true})); }; const pick = (ss) => { for (const s of ss) { const el = document.querySelector(s); if (el) return el; } return null; }; const u = pick([\"input[name='email']\", \"input[name='username']\", \"input[type='email']\"]), p = pick([\"input[name='password']\", \"input[type='password']\"]); if (!u || !p) return {filled: false, status: r.status, form: false}; set(u, c.email); set(p, c.password); const f = p.form; const b = f && f.querySelector(\"button[type='submit'], input[type='submit']\"); let started = false; const of = window.fetch, os = XMLHttpRequest.prototype.send; window.fetch = function (...a) { started = true; return of.apply(this, a); }; XMLHttpRequest.prototype.send = function (...a) { started = true; return os.apply(this, a); }; let submitted = false; try { if (b) { b.click(); submitted = true; } else if (f && f.requestSubmit) { f.requestSubmit(); submitted = true; } const t0 = Date.now(); while (submitted && !started && document.contains(p) && Date.now() - t0 < 5000) await new Promise((res) => setTimeout(res, 50)); } finally { window.fetch = of; XMLHttpRequest.prototype.send = os; } const consumed = submitted && (started || !document.contains(p)); if (document.contains(p)) set(p, \"\"); return {filled: true, status: r.status, form: true, field: u.name || u.type, submitted: consumed, cleared: !document.contains(p) || p.value === \"\"}; })()",
+  "templateSha256": "156d9d38ad2b66cc350445ddb85d491a05432d3139d101b4ef6b9a1bee02b5a0",
   "match": "An evaluate call is the handoff iff its script, with the one https URL inside the fetch(\"...\") literal replaced by the placeholder, has sha256 templateSha256, AND that URL matches urlPattern.",
   "urlPattern": "^https://[a-z0-9.-]+\\.s3(\\.[a-z0-9-]+)?\\.amazonaws\\.com/handoff/[0-9a-f]{32}\\.json\\?[^\"\\s]*X-Amz-Expires=(?:[1-9]|[1-9][0-9]|[12][0-9][0-9]|300)(?:&[^\"\\s]*)?$",
   "returnKeys": [
     "filled",
     "status",
     "form",
-    "field"
+    "field",
+    "submitted",
+    "cleared"
   ],
   "expiresSeconds": 300,
   "keyPattern": "handoff/<32 hex>.json",
@@ -32,5 +34,7 @@
     "input[type='password']"
   ],
   "credentialObject": "{\"email\": <the login identifier, an email or a username>, \"password\": <the password>}",
-  "v2": "v1 filled input[name='email'] only; the Harness demo page (app/demo-frontend/index.html) names its user field \"username\". v2 tries an ordered selector list and returns the matched field's name, never a value."
+  "v2": "v1 filled input[name='email'] only; the Harness demo page (app/demo-frontend/index.html) names its user field \"username\". v2 tries an ordered selector list and returns the matched field's name, never a value.",
+  "submitWaitMs": 5000,
+  "v3": "Live run 46280511072: the admin pass ran get_html after the v2 script filled the form, and the read echoed the password. v3 submits the form itself (its submit button, else requestSubmit), waits up to 5 s until the submit is consumed (the app's first fetch/XHR after the submit, or the form leaving the page), then clears the password field, and returns {filled, status, form, field, submitted, cleared}. The app's handler reads the password synchronously at submit, so clearing after that doesn't change the sign-in. When control returns to the agent, the DOM holds no password."
 }

@@ -3,7 +3,7 @@
 - **Intent:** ./intent.md
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-29, relayed verbatim by the commander, the owner's team lead: "采用推荐方案", "agree all , pls do", "选 B")
-- **Status:** signed-off
+- **Status:** shipped
 
 ## Behaviour
 1. `ci-agent/qa_login_handoff_spec.json` (v2): the one sign-in script (template, placeholder, sha256), the URL
