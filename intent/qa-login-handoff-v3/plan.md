@@ -4,7 +4,7 @@
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-30, relayed verbatim by the commander, the owner's team lead: "同意 v3")
 - **Accepted-for:** 1208ab7742b902a08baf2300412f377e494c51d5
-- **Status:** accepted
+- **Status:** shipped
 
 ## Files changed
 1. `ci-agent/qa_login_handoff_spec.json` (v3)

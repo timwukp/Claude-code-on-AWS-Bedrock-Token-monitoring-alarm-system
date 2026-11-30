@@ -3,7 +3,7 @@
 - **Intent:** ./intent.md
 - **Author:** Claude (AI agent)
 - **Accepted-by:** Tim WU (2026-11-30, relayed verbatim by the commander, the owner's team lead: "同意 v3")
-- **Status:** signed-off
+- **Status:** shipped
 
 ## Behaviour
 1. `ci-agent/qa_login_handoff_spec.json` v3. The script:

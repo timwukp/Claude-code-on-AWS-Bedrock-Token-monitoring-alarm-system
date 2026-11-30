@@ -3,7 +3,7 @@
 - **Chain:** `intent/qa-login-handoff/` · **Branch:** `feat/qa-login-handoff` off `main@149083c` · **Issue:** #139 · **PR:** #140
 - **Origin:** the password-exposure proposal (option 2, "采用推荐方案"), with the reset broker issuing the handoff ("选 B")
 - **Date:** 2026-11-29
-- **Verdict:** PASS offline. Deploy `Tums-dev-QaBroker` before merging; the live check follows (below)
+- **Verdict:** PASS, offline and live (run 46330665249, with v3 from feature 57b; below)
 
 ## What this report has to say plainly
 - **Before this change every UI QA run put the plaintext QA password into the model's context.** The agent read it from
@@ -78,6 +78,28 @@
    - the lease and hold items as before.
 3. Then the Ops Console (the commander's) adopts the handoff, then `owner-commands-b4.sh remove` and `verify`, then QA's
    guard.
+
+## Live check result (2026-11-30)
+B4 live check PASS: sink_check 0 hits — run 46330665249 (workflow_dispatch, leak_probe=true, main c42a206), viewer version 49873887-807f-474f-abfd-5fd72963187b, admin version 70adecb4-8cec-4fe2-ad06-b4100f8ffc25; QA per sink, each version: runtime logs 0, insights 0, Memory events 0, Memory records 0, spans 0; shape mode 0; positive control "get_html" viewer 376 + 5, admin 119 + 8
+
+- **Two runs were needed.** The first, 46280511072 (v2), failed check (f): the admin pass's `get_html` read the filled
+  form (6 hits). v3 (feature 57b, #142) submits and clears the field in the script. Run 46330665249 is the v3 check.
+- **Each pass:**
+  - logged its secret version;
+  - the script returned `filled`, `submitted` and `cleared` all true;
+  - the leak probe (one `get_html` right after the script) reported `signin_read_has_value: false`;
+  - no typing, readonly ok, and the admin pass made no click.
+- **Cleanup:**
+  - both handoffs were deleted after the script ran, and the handoff bucket held 0 objects afterwards, so any URL from
+    the run returns 403/404;
+  - both logins were rotated with sign-out;
+  - the lease was released, and the shared demo admin's secret is unchanged (2026-11-28T01:46:17Z).
+- **QA read at end + 15 min:**
+  - each pass's one `get_html` result was logged (1097 characters) and scanned;
+  - spans: the 2 expected sessions, with nothing after the end.
+- **The job itself is red on app findings only** (7 findings, no fix pushed). These are not part of B4.
+- PR #142's own run (46285166725, still v2 on main) also scanned 0, because its admin pass ran no `get_html`. It is
+  not counted.
 
 ## Still open
 - The early delete waits for the stream's `tool_result` message, a shape seen in the August capture and in today's
