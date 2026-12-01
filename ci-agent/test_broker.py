@@ -744,5 +744,40 @@ class BackstopTest(unittest.TestCase):
         self.assertEqual(out, {"ok": False, "error": "bad-request"})
 
 
+
+class BrokerLogLevelTest(unittest.TestCase):
+    """The broker's success lines must reach the log under the Lambda runtime's own level, not only in a test.
+    Live (2026-11-30, QA's 8c read): over 30 h the broker emitted 0 INFO lines and 6 WARNING ones, so the backstop's
+    "backstop rotated" never fed the BackstopRotated metric and the stale alarm stayed ALARM. Every other test here uses
+    assertLogs, which LOWERS the logger's level for its duration, so none of them could see this. This one runs in a
+    fresh interpreter with the root logger at WARNING (what the runtime leaves for a Text LoggingConfig with no
+    ApplicationLogLevel) and a plain handler at NOTSET, and never touches the broker logger's level itself."""
+    PROBE = r"""
+import io, json, logging, sys
+logging.root.handlers[:] = []
+logging.root.setLevel(logging.WARNING)
+seen = []
+class Keep(logging.Handler):
+    def emit(self, record):
+        seen.append(record.getMessage())
+logging.root.addHandler(Keep(level=logging.NOTSET))
+import test_broker as tb  # stubs boto3, imports qa_reset_broker fresh
+import qa_reset_broker as broker
+out = tb.BackstopWorld().run()
+print(json.dumps({"enabled": broker.LOG.isEnabledFor(logging.INFO), "out": out, "seen": seen}))
+"""
+
+    def test_the_backstop_success_line_is_emitted_at_the_runtime_level(self):
+        import subprocess
+        r = subprocess.run([sys.executable, "-B", "-c", self.PROBE], capture_output=True, text=True, timeout=60,
+                           cwd=os.path.dirname(os.path.abspath(__file__)))
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["out"], {"ok": True, "rotated": ["viewer", "admin"]})
+        self.assertTrue(got["enabled"], "the broker logger drops INFO at the runtime's WARNING root level")
+        self.assertTrue(any(m.startswith("backstop rotated viewer,admin (run backstop-") for m in got["seen"]), got["seen"])
+        self.assertTrue(any(m.startswith("rotated viewer (signOut=True)") for m in got["seen"]), got["seen"])
+
+
 if __name__ == "__main__":
     unittest.main()

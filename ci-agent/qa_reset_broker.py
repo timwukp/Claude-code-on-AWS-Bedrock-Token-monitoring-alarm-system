@@ -25,6 +25,10 @@ SPEC = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 ERRORS = tuple(SPEC["errors"])
 POLICY = SPEC["passwordPolicy"]
 LOG = logging.getLogger("qa_reset_broker")
+# The Lambda runtime leaves the root logger at WARNING for a Text LoggingConfig with no ApplicationLogLevel, so without
+# this every INFO line was dropped: "rotated …", "handoff …" and the backstop's "backstop rotated …", which the
+# BackstopRotated metric filter counts (live 2026-11-30: 0 INFO lines in 30 h; the stale alarm stayed ALARM).
+LOG.setLevel(logging.INFO)
 HANDOFF = SPEC["handoff"]
 HANDOFF_KEY = handoff_store.KEY
 PROTECTED = frozenset(SPEC["protectedSecretIds"])

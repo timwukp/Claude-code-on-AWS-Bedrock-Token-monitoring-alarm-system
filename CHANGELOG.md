@@ -6,6 +6,15 @@ are grouped by development milestone rather than strict semver releases.
 
 ## [Unreleased]
 
+### Fixed — the broker's success lines reach its log group (qa-broker-log-level)
+- **The backstop rotated correctly on its first fire, but its stale alarm stayed ALARM.** `qa_reset_broker` logged
+  "backstop rotated …" at INFO with no level of its own, and the Lambda runtime leaves the root logger at WARNING, so
+  no INFO line ever reached the log group (0 in 30 h). The tests missed it because `assertLogs` lowers the level.
+- **The fix:** `LOG.setLevel(logging.INFO)`. A test in a fresh interpreter, with the root at WARNING and no
+  assertLogs, pins it.
+- **`verify-qa-broker.sh` now checks the line arrives:** the probe's INFO line must reach the log group, counted
+  across every page. Before, it only checked that the metric filter existed. (PR #154)
+
 ### Fixed — a fetch wrapper's `.apply(` is not a write control (item 17e, qa-audit-method-call-strip)
 - **UI QA run 46357338943 went red on a false read-only violation.** The viewer's script wrapped `fetch` with
   `of.apply(this,arguments)` and clicked the read-only "Estimate" button. `audit_actions` read "apply" as a write word.
