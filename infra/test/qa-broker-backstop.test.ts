@@ -95,6 +95,13 @@ describe('QaBrokerStack backstop (item 8)', () => {
     expect(sh).toMatch(/simulate "\$BROKER_ROLE" s3:PutObject "arn:aws:s3:::\$BUCKET\/locks\/other\.json" implicitDeny/);
     expect(sh).toMatch(/simulate "\$BROKER_ROLE" secretsmanager:GetSecretValue "\$D_ARN" implicitDeny/);
     expect(sh).toMatch(/describe-rule --name "\$RULE"/);
+    // The success line must REACH the log group, not only have a filter (live 2026-11-30: the broker logged 0 INFO
+    // lines in 30 h, so BackstopRotated never fired). The no-lease probe logs "lease read: …" at INFO.
+    expect(sh).toMatch(/PROBE_MS=/);
+    expect(sh).toMatch(/filter-log-events[^\n]*--start-time "\$PROBE_MS"[^\n]*lease read/);
+    expect(sh).toMatch(/describe-metric-filters[^\n]*backstop rotated/);
+    // The CLI paginates filter-log-events and prints one count per page ("0 0 0"), which a string test reads as non-zero.
+    expect(sh).toMatch(/lease read[^\n]*\| awk '\{n \+= \$1\} END \{print n \+ 0\}'/);
   });
 
   describe('C5: synth refuses a config that would let the broker reach a protected secret', () => {

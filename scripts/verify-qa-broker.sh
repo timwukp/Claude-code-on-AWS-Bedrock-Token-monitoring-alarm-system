@@ -11,6 +11,9 @@
 #    lease first, so this probe writes nothing and signs nobody in.
 # 4. Item 8 (convergence 8a): the backstop rule is ENABLED on the spec's cron and has exactly one target, the broker,
 #    with no input (a constant payload would make the rule pass without ever rotating). Read-only.
+# 5. The broker's INFO lines REACH its log group: the no-lease probe in step 3 logs "lease read: …" at INFO, and that
+#    line must arrive (live 2026-11-30: 0 INFO lines in 30 h, so BackstopRotated never fired). And the metric filter
+#    that counts "backstop rotated" exists on that group. A filter with no lines to count is not a working alarm.
 # Prints no account ID, no ARN and no password. Exits non-zero on the first unexpected answer.
 set -euo pipefail
 
@@ -80,6 +83,7 @@ FN_POOL=$(aws lambda get-function-configuration --function-name "$FN" --region "
 echo "function pool: $([ "$FN_POOL" = "$POOL" ] && echo "tums-$ENV_NAME (ok)" || echo "NOT tums-$ENV_NAME")"
 [ "$FN_POOL" = "$POOL" ] || fails=$((fails + 1))
 
+PROBE_MS=$(python3 -c 'import time; print(int(time.time() * 1000) - 5000)')
 aws lambda invoke --function-name "$FN" --region "$REGION" --cli-binary-format raw-in-base64-out \
   --payload '{"action":"rotate","secret":"viewer","runId":"verify-probe-no-lease","signOut":false}' "$OUT" >/dev/null
 echo "probe (a runId that holds no lease): $(cat "$OUT")"
@@ -91,6 +95,19 @@ aws lambda invoke --function-name "$FN" --region "$REGION" --cli-binary-format r
 echo "handoff probe (no lease): $(cat "$OUT")"
 python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r == {"ok": False, "error": "no-lease"} else 1)' "$OUT" \
   || { echo "  EXPECTED {\"ok\": false, \"error\": \"no-lease\"}"; fails=$((fails + 1)); }
+
+LOG_GROUP=$(aws lambda get-function-configuration --function-name "$FN" --region "$REGION" --query LoggingConfig.LogGroup --output text)
+INFO_LINES=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do  # CloudWatch Logs delivery takes seconds to a minute
+  INFO_LINES=$(aws logs filter-log-events --log-group-name "$LOG_GROUP" --region "$REGION" --start-time "$PROBE_MS" --filter-pattern '"lease read"' --query 'length(events)' --output text | awk '{n += $1} END {print n + 0}')  # one count per page: sum
+  [ "$INFO_LINES" != "0" ] && break
+  sleep 10
+done
+echo "broker INFO lines from the probe in its log group: $INFO_LINES"
+[ "$INFO_LINES" != "0" ] || { echo "  EXPECTED >= 1: the broker's INFO lines don't reach its log group (is LOG.setLevel(logging.INFO) deployed?)"; fails=$((fails + 1)); }
+FILTERS=$(aws logs describe-metric-filters --log-group-name "$LOG_GROUP" --region "$REGION" --query 'length(metricFilters[?filterPattern==`"\"backstop rotated\""`])' --output text)
+echo "metric filters counting \"backstop rotated\": $FILTERS"
+[ "$FILTERS" = "1" ] || { echo "  EXPECTED 1"; fails=$((fails + 1)); }
 
 RULE_STATE=$(aws events describe-rule --name "$RULE" --region "$REGION" --query '[State,ScheduleExpression]' --output text)
 echo "backstop rule: $RULE_STATE"
